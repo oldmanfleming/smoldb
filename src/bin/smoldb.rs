@@ -1,9 +1,8 @@
-use std::{env::current_dir, net::SocketAddr};
-use tokio::signal;
-use tokio::sync::oneshot;
+use std::{env::current_dir, io, net::SocketAddr};
 
 use clap::{Parser, ValueEnum};
-use smoldb::{run, ServerResult, StorageType};
+use smoldb::{Bitcask, Server, ServerError, Sled, StorageError};
+use thiserror::Error;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
 
@@ -25,33 +24,45 @@ enum CliStorageType {
     Sled,
 }
 
-#[tokio::main]
-async fn main() -> ServerResult<()> {
+pub type CliResult<T> = std::result::Result<T, CliError>;
+
+#[derive(Error, Debug)]
+pub enum CliError {
+    #[error("IO error: {0}")]
+    Io(#[from] io::Error),
+
+    #[error("Storage error: {0}")]
+    StorageError(#[from] StorageError),
+
+    #[error("Server error: {0}")]
+    ServerError(#[from] ServerError),
+
+    #[error("Signal handler error: {0}")]
+    SignalError(#[from] ctrlc::Error),
+}
+
+fn main() -> CliResult<()> {
     init_tracing();
 
     let cli = Cli::parse();
     let addr = cli.addr;
-    let storage_type = cli.storage.unwrap_or(CliStorageType::Bitcask);
     let current_dir = current_dir()?;
+    let storage = cli.storage;
 
     info!("smoldb {}", env!("CARGO_PKG_VERSION"));
-    info!("storage type: {:?}", storage_type);
+    info!("storage engine: {:?}", storage);
     info!("working directory: {:?}", current_dir);
-
-    let (stop_tx, stop_rx) = oneshot::channel();
-
-    tokio::spawn(async move {
-        signal::ctrl_c().await.expect("failed to listen for event");
-        info!("shutting down server");
-        stop_tx.send(()).expect("failed to send stop signal");
-    });
-
     info!("listening on {}", addr);
 
-    match storage_type {
-        CliStorageType::Bitcask => run(addr, current_dir, StorageType::Bitcask, stop_rx).await?,
-        CliStorageType::Sled => run(addr, current_dir, StorageType::Sled, stop_rx).await?,
-    };
+    let mut server = Server::bind(addr)?;
+    let handle = server.shutdown_handle()?;
+
+    ctrlc::set_handler(move || handle.shutdown())?;
+
+    match storage.unwrap_or(CliStorageType::Bitcask) {
+        CliStorageType::Bitcask => server.listen(Bitcask::open(&current_dir)?),
+        CliStorageType::Sled => server.listen(Sled::open(&current_dir)?),
+    }?;
 
     info!("server stopped");
 

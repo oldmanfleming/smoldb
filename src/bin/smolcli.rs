@@ -50,28 +50,27 @@ struct RemoveCommand {
     key: String,
 }
 
-#[tokio::main]
-async fn main() -> ClientResult<()> {
+fn main() -> ClientResult<()> {
     let cli = Cli::parse();
 
     let client = Client::connect(cli.addr, cli.pool_size);
 
     match cli.command {
         Command::Get(GetCommand { key }) => {
-            if let Some(value) = client.get(key.clone()).await? {
+            if let Some(value) = client.get(key.clone())? {
                 println!("{}", value);
             } else {
                 println!("Key not found");
             }
         }
         Command::Set(SetCommand { key, value }) => {
-            client.set(key, value).await?;
+            client.set(key, value)?;
         }
         Command::Remove(RemoveCommand { key }) => {
-            client.remove(key).await?;
+            client.remove(key)?;
         }
         Command::List => {
-            let keys = client.list().await?;
+            let keys = client.list()?;
             for key in keys {
                 println!("{}", key);
             }

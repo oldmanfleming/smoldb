@@ -1,31 +1,26 @@
-use futures::sink::SinkExt;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+
+use byteorder::{BigEndian, ReadBytesExt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio_stream::StreamExt;
-use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
-/// The `NetError` type.
 #[derive(Error, Debug)]
 pub enum NetError {
-    /// An IO error.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// A bincode error.
     #[error("Serde error: {0}")]
-    Bincode(#[from] bincode::Error),
+    Serde(#[from] bincode::Error),
 
-    /// A server error.
-    #[error("Unexected error: {0}")]
-    Unexected(String),
+    #[error("Unexpected error: {0}")]
+    Unexpected(String),
 }
 
-/// The `NetResult` type.
 pub type NetResult<T> = std::result::Result<T, NetError>;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Request {
     Get { key: String },
     Set { key: String, value: String },
@@ -33,57 +28,126 @@ pub enum Request {
     List,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum GetResponse {
     Ok(Option<String>),
     Err(String),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SetResponse {
     Ok(()),
     Err(String),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RemoveResponse {
     Ok(()),
     Err(String),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ListResponse {
     Ok(Vec<String>),
     Err(String),
 }
 
-/// Helper trait for reading our defined request/response types from a tcp stream.
-pub trait NetReadExt {
-    async fn read<E: DeserializeOwned>(&mut self) -> NetResult<Option<E>>;
+pub fn open_connection(addr: SocketAddr) -> NetResult<TcpStream> {
+    let conn = TcpStream::connect(addr)?;
+    conn.set_nodelay(true)?;
+    Ok(conn)
 }
 
-/// Helper trait for writing our defined request/response types to a tcp stream.
-pub trait NetWriteExt {
-    async fn write<E: Serialize>(&mut self, request: E) -> NetResult<()>;
+/// Helper trait for interacting with a tcp stream using the defined network protocol.
+pub trait NetRead {
+    fn read_msg<E: DeserializeOwned>(&mut self) -> NetResult<E>;
 }
 
-impl NetReadExt for OwnedReadHalf {
-    async fn read<E: DeserializeOwned>(&mut self) -> NetResult<Option<E>> {
-        let mut reader = FramedRead::new(self, LengthDelimitedCodec::new());
-        if let Some(ser) = reader.next().await {
-            Ok(Some(bincode::deserialize(&ser?)?))
-        } else {
-            Ok(None)
-        }
+/// Helper trait for interacting with a tcp stream using the defined network protocol.
+pub trait NetWrite {
+    fn write_msg<E: Serialize>(&mut self, request: E) -> NetResult<()>;
+}
+
+impl<R: Read> NetRead for R {
+    fn read_msg<E: DeserializeOwned>(&mut self) -> NetResult<E> {
+        let len = self.read_u32::<BigEndian>()?;
+        let mut buffer = vec![0u8; len as usize];
+        self.read_exact(&mut buffer)?;
+        Ok(bincode::deserialize(&buffer)?)
     }
 }
 
-impl NetWriteExt for OwnedWriteHalf {
-    async fn write<E: Serialize>(&mut self, request: E) -> NetResult<()> {
-        let mut writer = FramedWrite::new(self, LengthDelimitedCodec::new());
-        let ser = bincode::serialize(&request)?;
-        writer.send(ser.into()).await?;
-        writer.flush().await?;
+impl<W: Write> NetWrite for W {
+    fn write_msg<E: Serialize>(&mut self, msg: E) -> NetResult<()> {
+        let ser = bincode::serialize(&msg)?;
+        let len = u32::try_from(ser.len())
+            .map_err(|_| NetError::Unexpected("message too large".into()))?;
+        let mut buffer = Vec::with_capacity(4 + ser.len());
+        buffer.extend_from_slice(&len.to_be_bytes());
+        buffer.extend_from_slice(&ser);
+        self.write_all(&buffer)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_round_trip() {
+        let msg = Request::Set {
+            key: "k".into(),
+            value: "v".into(),
+        };
+
+        let mut buf = Vec::new();
+        buf.write_msg(&msg).unwrap();
+
+        let mut reader = &buf[..];
+        let decoded: Request = reader.read_msg().unwrap();
+        assert_eq!(decoded, msg);
+        assert!(reader.is_empty(), "found extra bytes");
+    }
+
+    #[test]
+    fn multiple_frames() {
+        let mut buf = Vec::new();
+        buf.write_msg(Request::Get { key: "a".into() }).unwrap();
+        buf.write_msg(Request::List).unwrap();
+        buf.write_msg(Request::Remove { key: "b".into() }).unwrap();
+
+        let mut r = &buf[..];
+        assert_eq!(
+            r.read_msg::<Request>().unwrap(),
+            Request::Get { key: "a".into() }
+        );
+        assert_eq!(r.read_msg::<Request>().unwrap(), Request::List);
+        assert_eq!(
+            r.read_msg::<Request>().unwrap(),
+            Request::Remove { key: "b".into() }
+        );
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn wire_format_is_u32_be_length_prefix() {
+        let mut buf = Vec::new();
+        buf.write_msg(Request::List).unwrap();
+
+        let body = bincode::serialize(&Request::List).unwrap();
+        assert_eq!(&buf[..4], &(body.len() as u32).to_be_bytes());
+        assert_eq!(&buf[4..], &body[..]);
+    }
+
+    #[test]
+    fn eof_and_truncation_are_errors() {
+        let mut empty: &[u8] = &[];
+        assert!(empty.read_msg::<Request>().is_err());
+
+        let mut buf = Vec::new();
+        buf.write_msg(Request::Get { key: "abc".into() }).unwrap();
+        let mut truncated = &buf[..buf.len() - 1];
+        assert!(truncated.read_msg::<Request>().is_err());
     }
 }

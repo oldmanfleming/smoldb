@@ -1,198 +1,122 @@
-// These tests are a bit clunky because bench_with_input does not support async functions.
-
 use assert_cmd::prelude::*;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use smoldb::Client;
-use std::net::SocketAddr;
-use std::path::Path;
-use std::process::Command;
-use std::sync::mpsc::{self, SyncSender};
-use std::thread::JoinHandle;
-use std::{thread, time::Duration};
+use std::net::{SocketAddr, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use tokio::runtime::Runtime;
-use tokio::task::{self};
 
 const ADDR: &str = "127.0.0.1:4011";
 const NUM_OPS: u64 = 1000;
+const POOL_SIZE: usize = 10;
+const STORAGE_TYPES: &[&str] = &["bitcask", "sled"];
 
 fn get_bench(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-
-    let storage_types = &["bitcask", "sled"];
-
-    let mut group = c.benchmark_group("get_bench");
-
-    for &storage in storage_types {
-        group.bench_with_input(
-            BenchmarkId::new("get_bench", format!("{:?}", storage)),
-            &storage,
-            |b, &storage| {
-                // Setup
-                let dir = TempDir::new().unwrap();
-                let addr: SocketAddr = ADDR.parse().unwrap();
-                let ops: Vec<u64> = (0..NUM_OPS).collect();
-                let (tx, handle) = start_server(dir.path(), storage, addr);
-                let client = rt.block_on(async {
-                    let client = Client::connect(addr, 10);
-                    set_keys(client.clone(), ops.clone()).await;
-                    client
-                });
-
-                // Benchmark
-                b.to_async(&rt)
-                    .iter(|| get_keys(client.clone(), ops.clone()));
-
-                // Teardown
-                tx.send(()).unwrap();
-                handle.join().unwrap();
-            },
-        );
-    }
-    group.finish();
+    bench_op(c, "get_bench", true, get_key);
 }
 
 fn set_bench(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-
-    let storage_types = &["bitcask", "sled"];
-
-    let mut group = c.benchmark_group("set_bench");
-
-    for &storage in storage_types {
-        group.bench_with_input(
-            BenchmarkId::new("set_bench", format!("{:?}", storage)),
-            &storage,
-            |b, &storage| {
-                // Setup
-                let dir = TempDir::new().unwrap();
-                let addr: SocketAddr = ADDR.parse().unwrap();
-                let ops: Vec<u64> = (0..NUM_OPS).collect();
-                let (tx, handle) = start_server(dir.path(), storage, addr);
-                let client = Client::connect(addr, 10);
-
-                // Benchmark
-                b.to_async(&rt)
-                    .iter(|| set_keys(client.clone(), ops.clone()));
-
-                // Teardown
-                tx.send(()).unwrap();
-                handle.join().unwrap();
-            },
-        );
-    }
-    group.finish();
+    bench_op(c, "set_bench", false, set_key);
 }
 
 fn get_and_set_bench(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
+    bench_op(c, "get_and_set_bench", false, |client, i| {
+        set_key(client, i);
+        get_key(client, i);
+    });
+}
 
-    let storage_types = &["bitcask", "sled"];
+/// Benchmarks an operation applied to NUM_OPS keys, spread across POOL_SIZE threads, for each storage engine.
+/// If preload is set, every key is written once before measuring.
+fn bench_op(c: &mut Criterion, group_name: &str, preload: bool, op: fn(&Client, u64)) {
+    let mut group = c.benchmark_group(group_name);
+    let addr: SocketAddr = ADDR.parse().unwrap();
+    let keys: Vec<u64> = (0..NUM_OPS).collect();
 
-    let mut group = c.benchmark_group("get_and_set_bench");
+    for &storage in STORAGE_TYPES {
+        let server = ServerProcess::start(storage, addr);
+        let client = Client::connect(addr, POOL_SIZE);
+        if preload {
+            run_concurrently(&client, &keys, set_key);
+        }
 
-    for &storage in storage_types {
         group.bench_with_input(
-            BenchmarkId::new("get_and_set_bench", format!("{:?}", storage)),
+            BenchmarkId::new(group_name, format!("{:?}", storage)),
             &storage,
-            |b, &storage| {
-                // Setup
-                let dir = TempDir::new().unwrap();
-                let addr: SocketAddr = ADDR.parse().unwrap();
-                let ops: Vec<u64> = (0..NUM_OPS).collect();
-                let (tx, handle) = start_server(dir.path(), storage, addr);
-                let client = Client::connect(addr, 10);
-
-                // Benchmark
-                b.to_async(&rt)
-                    .iter(|| get_and_set_keys(client.clone(), ops.clone()));
-
-                // Teardown
-                tx.send(()).unwrap();
-                handle.join().unwrap();
-            },
+            |b, _| b.iter(|| run_concurrently(&client, &keys, op)),
         );
+        // server is dropped here, stopping the server before the next engine starts on the same port.
+        drop(server);
     }
     group.finish();
 }
 
-async fn set_keys(client: smoldb::Client, keys: Vec<u64>) {
-    let tasks: Vec<_> = keys
-        .into_iter()
-        .map(|i| {
-            let client_clone = client.clone();
-            task::spawn(async move {
-                client_clone
-                    .set(format!("key{}", i), "value".to_string())
-                    .await
-                    .unwrap();
-            })
-        })
-        .collect();
-    for task in tasks {
-        task.await.unwrap();
-    }
-}
-
-async fn get_keys(client: smoldb::Client, keys: Vec<u64>) {
-    let tasks: Vec<_> = keys
-        .into_iter()
-        .map(|i| {
-            let client_clone = client.clone();
-            task::spawn(async move {
-                let val = client_clone.get(format!("key{}", i)).await.unwrap();
-                assert_eq!(val, Some("value".to_string()));
-            })
-        })
-        .collect();
-    for task in tasks {
-        task.await.unwrap();
-    }
-}
-
-async fn get_and_set_keys(client: smoldb::Client, keys: Vec<u64>) {
-    let tasks: Vec<_> = keys
-        .into_iter()
-        .map(|i| {
-            let client_clone = client.clone();
-            task::spawn(async move {
-                client_clone
-                    .set(format!("key{}", i), "value".to_string())
-                    .await
-                    .unwrap();
-                let val = client_clone.get(format!("key{}", i)).await.unwrap();
-                assert_eq!(val, Some("value".to_string()));
-            })
-        })
-        .collect();
-    for task in tasks {
-        task.await.unwrap();
-    }
-}
-
-fn start_server(
-    dir: &Path,
-    storage_type: &str,
-    addr: SocketAddr,
-) -> (SyncSender<()>, JoinHandle<()>) {
-    let (tx, rx) = mpsc::sync_channel(0);
-    let mut server = Command::cargo_bin("smoldb").unwrap();
-    let mut child = server
-        .args(&[
-            "--storage",
-            storage_type,
-            "--addr",
-            addr.to_string().as_str(),
-        ])
-        .current_dir(dir)
-        .spawn()
-        .unwrap();
-    let handle = thread::spawn(move || {
-        let _ = rx.recv(); // wait for main thread to finish
-        child.kill().expect("server exited before killed");
+/// Splits keys into pool sized chunks and applies op to each chunk on its own thread.
+fn run_concurrently(client: &Client, keys: &[u64], op: fn(&Client, u64)) {
+    let chunk_size = keys.len().div_ceil(POOL_SIZE);
+    thread::scope(|s| {
+        for chunk in keys.chunks(chunk_size) {
+            s.spawn(move || {
+                for &i in chunk {
+                    op(client, i);
+                }
+            });
+        }
     });
-    thread::sleep(Duration::from_secs(1));
-    (tx, handle)
+}
+
+fn set_key(client: &Client, i: u64) {
+    client
+        .set(format!("key{}", i), "value".to_string())
+        .unwrap();
+}
+
+fn get_key(client: &Client, i: u64) {
+    let val = client.get(format!("key{}", i)).unwrap();
+    assert_eq!(val, Some("value".to_string()));
+}
+
+/// A running smoldb server process. The server is killed and reaped on drop.
+struct ServerProcess {
+    child: Child,
+    _dir: TempDir, // keeps the data directory alive for as long as the server runs
+}
+
+impl ServerProcess {
+    fn start(storage_type: &str, addr: SocketAddr) -> Self {
+        let dir = TempDir::new().unwrap();
+        let child = Command::cargo_bin("smoldb")
+            .unwrap()
+            .args(["--storage", storage_type, "--addr", &addr.to_string()])
+            .current_dir(dir.path())
+            // keep server logs out of criterion's output (remove these to debug a failing server)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_until_listening(addr);
+        ServerProcess { child, _dir: dir }
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Polls until the server accepts connections, so the bench doesn't rely on a fixed startup sleep.
+fn wait_until_listening(addr: SocketAddr) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(addr).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "server did not start listening on {addr}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 criterion_group!(benches, get_bench, set_bench, get_and_set_bench);

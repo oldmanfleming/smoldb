@@ -1,6 +1,6 @@
 mod net;
 
 pub use net::{
-    GetResponse, ListResponse, NetError, NetReadExt, NetWriteExt, RemoveResponse, Request,
-    SetResponse,
+    open_connection, GetResponse, ListResponse, NetError, NetRead, NetWrite, RemoveResponse,
+    Request, SetResponse,
 };

@@ -1,159 +1,263 @@
-use std::io;
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::{io, sync::atomic::AtomicBool};
 
 use thiserror::Error;
-use tokio::{
-    net::{TcpListener, TcpStream},
-    select,
-    sync::oneshot,
-};
-use tracing::{debug, error};
+use tracing::{debug, error, info, info_span};
 
 use crate::net::{
-    GetResponse, ListResponse, NetError, NetReadExt, NetWriteExt, RemoveResponse, Request,
-    SetResponse,
+    GetResponse, ListResponse, NetError, NetRead, NetWrite, RemoveResponse, Request, SetResponse,
 };
 
-use super::storage::{Bitcask, Sled, Storage, StorageError};
+use super::storage::{Storage, StorageError};
 
-/// The `ServerError` type for `Server`.
 #[derive(Error, Debug)]
 pub enum ServerError {
-    /// An IO error.
     #[error("IO error: {0}")]
     Io(#[from] io::Error),
 
-    /// A storage error.
     #[error("Storage error: {0}")]
     StorageError(#[from] StorageError),
 
-    /// A codec error.
-    #[error("Codec error: {0}")]
-    CodecError(#[from] NetError),
+    #[error("Networking error: {0}")]
+    Net(#[from] NetError),
 }
 
-/// The `ServerResult` type for `Server`.
 pub type ServerResult<T> = std::result::Result<T, ServerError>;
 
-/// The storage type.
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub enum StorageType {
-    /// Bitcask storage.
-    Bitcask,
-    /// Sled storage.
-    Sled,
+pub struct Server {
+    listener: TcpListener,
+    shutdown: Arc<AtomicBool>,
+    connections: Arc<Mutex<HashMap<u64, TcpStream>>>,
+    handles: Vec<JoinHandle<()>>,
+    next_id: u64,
 }
 
-/// Runs the smoldb server at the given address with the given stop signal.
-pub async fn run(
+pub struct ShutdownHandle {
     addr: SocketAddr,
-    dir: PathBuf,
-    storage_type: StorageType,
-    rx: oneshot::Receiver<()>,
-) -> ServerResult<()> {
-    let listener = TcpListener::bind(addr).await?;
-    match storage_type {
-        StorageType::Bitcask => listen(listener, Bitcask::open(&dir)?, rx).await,
-        StorageType::Sled => listen(listener, Sled::open(&dir)?, rx).await,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl ShutdownHandle {
+    pub fn shutdown(&self) {
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            // We are already shutting down. Just return.
+            return;
+        }
+        // We connect to our own server from the background thread to wake the server
+        // from any blocking accept() call and force it to check the shutdown flag
+        let _ = TcpStream::connect(self.addr);
     }
 }
 
-async fn listen<S: Storage>(
-    listener: TcpListener,
-    storage: S,
-    rx: oneshot::Receiver<()>,
-) -> ServerResult<()> {
-    select! {
-        _ = async {
-            loop {
-                let (stream, _) = match listener.accept().await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        error!("error accepting connection: {}", e);
-                        continue;
-                    }
-                };
+impl Server {
+    pub fn bind(addr: SocketAddr) -> ServerResult<Self> {
+        let listener = TcpListener::bind(addr)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let connections = Arc::default();
+        let handles = Vec::new();
+        let counter = 0;
+        Ok(Server {
+            listener,
+            shutdown,
+            connections,
+            handles,
+            next_id: counter,
+        })
+    }
+
+    pub fn shutdown_handle(&self) -> ServerResult<ShutdownHandle> {
+        let addr = self.listener.local_addr()?;
+        Ok(ShutdownHandle {
+            addr,
+            shutdown: self.shutdown.clone(),
+        })
+    }
+
+    pub fn local_addr(&self) -> ServerResult<SocketAddr> {
+        Ok(self.listener.local_addr()?)
+    }
+
+    /// Instruct the Server to begin accepting connections and server requests
+    /// using the provided Storage engine. This is a blocking call.
+    pub fn listen<S: Storage>(&mut self, storage: S) -> ServerResult<()> {
+        // keep track of conns and thread handles to attempt gracefull shutdown
+        for stream in self.listener.incoming() {
+            if self.shutdown.load(Ordering::Acquire) {
+                info!("initiating server shutdown");
+                break;
+            }
+
+            // accepting, modifying and cloning the stream should not cause the server to exit
+            let stream = match stream {
+                Ok(s) => s,
+                Err(e) => {
+                    error!("accept failed: {e}");
+                    continue;
+                }
+            };
+            if let Err(e) = stream.set_nodelay(true) {
+                error!("setting nodelay failed on stream: {e}");
+                continue;
+            }
+            let peer_addr = match stream.peer_addr() {
+                Ok(a) => a,
+                Err(e) => {
+                    error!("peer_addr failed: {e}");
+                    continue;
+                }
+            };
+            let clone = match stream.try_clone() {
+                Ok(c) => c,
+                Err(e) => {
+                    error!("stream clone failed: {e}");
+                    continue;
+                }
+            };
+
+            let id = self.next_id;
+            self.next_id += 1;
+            self.connections.lock().unwrap().insert(id, clone);
+
+            let span = info_span!("conn", id, peer = %peer_addr);
+
+            let handle = thread::spawn({
+                let conns = self.connections.clone();
                 let storage = storage.clone();
-                tokio::spawn(async move {
-                    let addr = stream.peer_addr().unwrap();
-                    match serve(storage, stream).await {
-                        Ok(_) => debug!("{}: connection closed", addr),
-                        Err(e) => error!("{}: error serving connection: {}", addr, e),
-                    }
+                move || {
+                    let _guard = span.enter();
+                    debug!("connection established");
+                    match Self::serve(stream, storage) {
+                        Ok(()) => debug!("connection closed"),
+                        Err(e) => error!("connection unexpectedly closed: {e}"),
+                    };
+                    conns.lock().unwrap().remove(&id);
+                }
+            });
+            self.handles.retain(|h: &JoinHandle<()>| !h.is_finished()); // clean any finished handles so the vec doesn't grow indefinitely
+            self.handles.push(handle);
+        }
 
-                });
-            }
-        } => {},
-        _ = rx => {},
-    };
-    Ok(())
-}
+        // inflight connections need to be closed
+        for conn in self.connections.lock().unwrap().values() {
+            let _ = conn.shutdown(Shutdown::Both); // ignore results as this is best-effort
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join(); // ignore results as this is best-effort
+        }
+        Ok(())
+    }
 
-async fn serve<S: Storage>(storage: S, stream: TcpStream) -> ServerResult<()> {
-    let peer_addr = stream.peer_addr()?;
-    let (mut reader, mut writer) = stream.into_split();
-    debug!("{}: connection established", peer_addr);
-    loop {
-        let request = if let Some(r) = reader.read::<Request>().await? {
-            r
-        } else {
-            return Ok(());
-        };
-        match request {
-            Request::Get { key } => {
-                debug!("{}: get {}", peer_addr, &key);
-                let response = match storage.get(key) {
-                    Ok(value) => GetResponse::Ok(value),
-                    Err(e) => GetResponse::Err(format!("test: {}", e.to_string())),
-                };
-                writer.write(response).await?;
-            }
-            Request::Set { key, value } => {
-                debug!("{}: set {} {}", peer_addr, &key, &value);
-                let response = match storage.set(key, value) {
-                    Ok(()) => SetResponse::Ok(()),
-                    Err(e) => SetResponse::Err(e.to_string()),
-                };
-                writer.write(response).await?;
-            }
-            Request::Remove { key } => {
-                debug!("{}: remove {}", peer_addr, &key);
-                let response = match storage.remove(key) {
-                    Ok(()) => RemoveResponse::Ok(()),
-                    Err(e) => RemoveResponse::Err(e.to_string()),
-                };
-                writer.write(response).await?;
-            }
-            Request::List => {
-                debug!("{}: list", peer_addr);
-                let keys = storage.list_keys();
-                let response = ListResponse::Ok(keys);
-                writer.write(response).await?;
+    fn serve<S: Storage>(mut stream: TcpStream, storage: S) -> ServerResult<()> {
+        loop {
+            let result = stream.read_msg::<Request>();
+            let request = match result {
+                Ok(r) => r,
+                // if the connection was closed, we should not consider this an error.
+                Err(NetError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+
+                Err(e) => return Err(e.into()),
+            };
+            match request {
+                Request::Get { key } => {
+                    debug!("get {}", &key);
+                    let response = match storage.get(key) {
+                        Ok(value) => GetResponse::Ok(value),
+                        Err(e) => GetResponse::Err(e.to_string()),
+                    };
+                    stream.write_msg(response)?;
+                }
+                Request::Set { key, value } => {
+                    debug!("set {} {}", &key, &value);
+                    let response = match storage.set(key, value) {
+                        Ok(()) => SetResponse::Ok(()),
+                        Err(e) => SetResponse::Err(e.to_string()),
+                    };
+                    stream.write_msg(response)?;
+                }
+                Request::Remove { key } => {
+                    debug!("remove {}", &key);
+                    let response = match storage.remove(key) {
+                        Ok(()) => RemoveResponse::Ok(()),
+                        Err(e) => RemoveResponse::Err(e.to_string()),
+                    };
+                    stream.write_msg(response)?;
+                }
+                Request::List => {
+                    debug!("list");
+                    let keys = storage.list_keys();
+                    let response = ListResponse::Ok(keys);
+                    stream.write_msg(response)?;
+                }
             }
         }
     }
 }
 
-// #[cfg(test)]
-// mod tests {
-//     use tempfile::TempDir;
-//     use tokio::sync::oneshot;
-//     use tokio::time;
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
 
-//     use super::*;
+    use tempfile::TempDir;
 
-//     #[tokio::test]
-//     async fn test_run() {
-//         let addr = "127.0.0.1:4014".parse().unwrap();
-//         let dir = TempDir::new().unwrap();
-//         let storage_type = StorageType::Bitcask;
-//         let (tx, rx) = oneshot::channel();
-//         let handle = tokio::spawn(async move {
-//             run(addr, dir.into_path(), storage_type, rx).await;
-//         });
-//         time::sleep(time::Duration::from_secs(1)).await;
-//         tx.send(()).unwrap();
-//         handle.await.unwrap();
-//     }
-// }
+    use crate::{Bitcask, Client};
+
+    use super::*;
+
+    #[test]
+    fn serves_and_shuts_down() {
+        let dir = TempDir::new().unwrap();
+        let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let handle = server.shutdown_handle().unwrap();
+        let storage = Bitcask::open(dir.path()).unwrap();
+        let t = thread::spawn(move || server.listen(storage));
+
+        let client = Client::connect(addr, 2);
+        client.set("k".into(), "v".into()).unwrap();
+        assert_eq!(client.get("k".into()).unwrap(), Some("v".into()));
+
+        handle.shutdown();
+        t.join().unwrap().unwrap(); // returns only once every connection thread has exited
+    }
+
+    #[test]
+    fn no_leaked_connections() {
+        let dir = TempDir::new().unwrap();
+        let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let handle = server.shutdown_handle().unwrap();
+        let conns = server.connections.clone(); // keep an external reference to the internal count for assertions.
+        let storage = Bitcask::open(dir.path()).unwrap();
+        let t = thread::spawn(move || server.listen(storage).unwrap());
+
+        // The pool connects lazily, so make requests to actually open connections.
+        for i in 0..5 {
+            let client = Client::connect(addr, 2);
+            client.set(format!("k{i}"), "v".into()).unwrap();
+            wait_until(|| conns.lock().unwrap().len() >= 1);
+            drop(client); // closes its pooled connection(s)
+        }
+
+        // Assert before shutdown force-closes and joins everything,
+        // which would hide a connection that's never cleaned up on its own.
+        wait_until(|| conns.lock().unwrap().is_empty());
+
+        handle.shutdown();
+        t.join().unwrap();
+    }
+
+    fn wait_until(cond: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !cond() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "condition not met within 2s"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
