@@ -3,6 +3,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use smoldb::Client;
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -38,13 +39,13 @@ fn bench_op(c: &mut Criterion, group_name: &str, preload: bool, op: fn(&Client, 
         let server = ServerProcess::start(storage, addr);
         let client = Client::connect(addr, POOL_SIZE);
         if preload {
-            run_concurrently(&client, &keys, set_key);
+            run_dynamic(&client, &keys, set_key);
         }
 
         group.bench_with_input(
             BenchmarkId::new(group_name, format!("{:?}", storage)),
             &storage,
-            |b, _| b.iter(|| run_concurrently(&client, &keys, op)),
+            |b, _| b.iter(|| run_dynamic(&client, &keys, op)),
         );
         // server is dropped here, stopping the server before the next engine starts on the same port.
         drop(server);
@@ -52,15 +53,17 @@ fn bench_op(c: &mut Criterion, group_name: &str, preload: bool, op: fn(&Client, 
     group.finish();
 }
 
-/// Splits keys into pool sized chunks and applies op to each chunk on its own thread.
-fn run_concurrently(client: &Client, keys: &[u64], op: fn(&Client, u64)) {
-    let chunk_size = keys.len().div_ceil(POOL_SIZE);
+/// Spawns threads that each work on ops until size of keys has been achieved.
+fn run_dynamic(client: &Client, keys: &[u64], op: fn(&Client, u64)) {
+    let next = AtomicUsize::new(0);
     thread::scope(|s| {
-        for chunk in keys.chunks(chunk_size) {
-            s.spawn(move || {
-                for &i in chunk {
-                    op(client, i);
+        for _ in 0..POOL_SIZE {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= keys.len() {
+                    break;
                 }
+                op(client, keys[i]);
             });
         }
     });
