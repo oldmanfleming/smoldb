@@ -1,0 +1,136 @@
+PHASE 1: LEADER ELECTION AND THE DETERMINISTIC SIMULATOR
+========================================================
+
+Goal
+----
+
+A cluster of in-memory RaftNodes, driven by a simulator, that reliably elects
+exactly one leader per term, and elects a new one when the leader is cut off.
+There's no log replication yet; heartbeats are empty AppendEntries.
+
+Read first
+----------
+
+- Raft paper §5.1 (basics), §5.2 (leader election)
+- Figure 2: the RequestVote RPC box, the Rules for Servers "All Servers",
+  "Followers" and "Candidates" sections, and the term-related parts of
+  AppendEntries
+- Students' Guide: the sections on timers and on "term confusion"
+
+Build
+-----
+
+1. Types and messages
+~~~~~~~~~~~~~~~~~~~~~
+
+Fill in RequestVote/RequestVoteResponse and a minimal
+AppendEntries/AppendEntriesResponse (term and leader id are enough for
+heartbeats) from Figure 2. Leave the log fields in place but unused, or add
+them in phase 2.
+
+2. RaftNode for elections
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+State you'll need. Work out the exact fields from Figure 2:
+
+- persistent-in-spirit: current term and who you voted for in that term (phase
+  3 makes these durable)
+- volatile: role, election timer (elapsed ticks and a randomized timeout),
+  votes received when a candidate, known leader
+
+Behaviors to implement, each traceable to a line of Figure 2:
+
+- On tick(): followers and candidates start an election when the timer expires;
+  leaders send heartbeats every heartbeat_interval.
+- Starting an election: what changes in your own state, who you vote for, and
+  what you send.
+- Handling RequestVote: when to grant a vote and when to refuse.
+- Handling RequestVoteResponse: when you become leader, and what you do
+  immediately after.
+- Handling any message with a higher term.
+- When the election timer resets, and when it doesn't. This is subtle; see the
+  pitfalls below.
+
+3. The simulator (sim.rs, test-only)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+    struct Cluster {
+        nodes: BTreeMap<NodeId, RaftNode>,
+        in_flight: Vec<Envelope>,        // messages "on the wire"
+        rng: StdRng,                     // one seed drives everything
+        partitions: /* which node pairs can't talk */,
+        // knobs: drop probability, max delay, duplicate probability ...
+    }
+
+    struct Envelope { from: NodeId, to: NodeId, msg: Message, deliver_at: u64 /* sim time */ }
+
+    impl Cluster {
+        fn new(n: usize, seed: u64) -> Self;
+        fn tick_all(&mut self);                 // advance sim time; tick every node; route outputs
+        fn deliver_due(&mut self);              // deliver (or drop) messages whose time has come
+        fn run_for(&mut self, ticks: u64);
+        fn partition(&mut self, groups: &[&[NodeId]]);
+        fn heal(&mut self);
+        fn leaders(&self) -> Vec<(NodeId, Term)>;
+        // invariant checks, run after every step:
+        fn check_invariants(&self);
+    }
+
+Design decisions to make yourself:
+
+- Should messages be delivered in arbitrary order, or FIFO per sender/receiver
+  pair? (Real TCP is FIFO per connection, but reconnects break that. Raft must
+  be correct without ordering, so test without it.)
+- How do you represent a crashed node in the simulator? (Phase 3 needs this;
+  leave room for it now.)
+
+4. Logging
+~~~~~~~~~~
+
+Even in the simulator, emit tracing events with a span such as node{id term
+role}. When a seed fails you'll read these line by line.
+
+Done when
+---------
+
+All of these pass over many seeds (for example 1,000 per test, which should run
+in seconds):
+
+[ ] Election safety: at most one leader per term, checked after every simulator
+    step, not only at the end.
+[ ] A healthy 3-node and 5-node cluster elects a leader within a bounded number
+    of ticks.
+[ ] After isolating the leader, the rest of the cluster elects a new leader
+    with a higher term.
+[ ] A node isolated alone or in a minority never becomes leader, though its
+    term may keep climbing.
+[ ] After healing, the old leader steps down when it sees the higher term.
+[ ] With 10–20% message loss, a leader is still eventually elected.
+[ ] Every failure prints the seed, and rerunning with that seed reproduces the
+    same trace.
+
+Pitfalls
+--------
+
+- Resetting the election timer on every message. Figure 2 and the Students'
+  Guide are specific about which events reset it. Resetting too often lets a
+  partitioned node with a stale view block elections.
+- Forgetting to reset voted_for when the term increases. Without it, a node can
+  never vote again, or votes twice in one term.
+- Counting votes from old terms. A RequestVoteResponse that arrives late can
+  belong to an earlier election.
+- Reusing the same random timeout. Re-randomize on each reset, or else split
+  votes can repeat forever.
+- Only checking invariants at the end of a test. Two leaders that exist briefly
+  in the same term is a safety violation, even if it resolves itself.
+
+Check your understanding
+------------------------
+
+- Why can a candidate receive votes from a majority and still not be the only
+  node that believes it's leader? Is that a safety violation? (What exactly
+  does election safety promise?)
+- What should a leader do when it receives AppendEntries with the same term
+  from another node? Can that happen?
+- Why does a node that sees a higher term in a response step down, even though
+  it initiated the exchange?

@@ -1,0 +1,80 @@
+PHASE 7: EXTENSIONS
+===================
+
+Pick any of these, in any order. Each one is a self-contained learning project
+on top of a working cluster.
+
+Snapshots and log compaction
+----------------------------
+
+Read: Raft paper §7, thesis chapter 5.
+
+- The log grows forever, and a restarted node replays all of it. Snapshot the
+  state machine at some index, then discard the log up to that index.
+- Followers that are too far behind need the InstallSnapshot RPC.
+- smoldb tie-in: Bitcask already compacts. Think about how a Bitcask snapshot
+  (a consistent set of data files) relates to a Raft snapshot, and where
+  session/deduplication state from phase 5 has to go.
+- Done when: the log stays bounded under a long write workload, and a node
+  wiped and re-added (see phase 3) catches up via snapshot.
+
+PreVote
+-------
+
+Read: thesis §9.6.
+
+- A node that's partitioned alone keeps incrementing its term. When it rejoins,
+  its high term forces the healthy leader to step down. PreVote adds a trial
+  election that doesn't increase anyone's term.
+- Done when: a simulator test shows the disruption without PreVote, and no
+  disruption with it.
+
+Batching and pipelining
+-----------------------
+
+Read: thesis §10.2. Also revisit the client pipelining and "smart batching"
+ideas from the sync migration.
+
+- The leader sends multiple AppendEntries to a follower without waiting for
+  each response (pipelining), and groups proposals into one entry batch
+  (batching).
+- fsync once per batch, not once per entry. This is usually the biggest single
+  performance improvement.
+- Done when: the criterion bench shows the throughput gain, and the simulator
+  invariants still pass.
+
+Membership changes
+------------------
+
+Read: thesis chapter 4 (single-server changes). Joint consensus (paper §6) is
+the more general alternative.
+
+- Add or remove one node at a time through special log entries.
+- A subtle bug exists in the original single-server algorithm: see the thesis
+  errata and Ongaro's raft-dev post on it. Find the fix and understand why it's
+  needed.
+- Done when: you can grow a running cluster from 3 to 5 nodes and shrink it
+  back without downtime or lost writes.
+
+Leader leases
+-------------
+
+Read: thesis §6.4.1.
+
+- Reads without a heartbeat round, at the cost of assuming bounded clock drift.
+- Done when: you can show both the latency improvement and, in the simulator
+  with skewed clocks, the unsafe read it permits when the clock assumption is
+  broken.
+
+Paxos, as a comparison
+----------------------
+
+Read: Paxos Made Simple, then Howard & Mortier's Paxos vs Raft (links in
+resources.txt).
+
+- Implement single-decree Paxos in the simulator. It's small, and you already
+  have the test harness.
+- Write a short comparison in specs/raft/paxos-notes.txt: how proposal numbers
+  relate to terms, how Paxos's phase 1 relates to Raft's election, and what
+  Raft's election restriction buys you that Multi-Paxos implementations have to
+  do differently.

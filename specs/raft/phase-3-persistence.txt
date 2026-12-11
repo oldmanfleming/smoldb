@@ -1,0 +1,111 @@
+PHASE 3: PERSISTENCE AND CRASH RECOVERY
+=======================================
+
+Goal
+----
+
+Nodes can crash at any point and restart from disk, and every phase 2 invariant
+still holds.
+
+Read first
+----------
+
+- Figure 2: the Persistent state on all servers box, and the note "Updated on
+  stable storage before responding to RPCs"
+- Raft thesis §3.8 (persisted state and server restarts) and §11.7 (on fsync
+  and write-ahead logs)
+- Your own Bitcask implementation: you've already solved append-only logs with
+  CRCs, and you can reuse those ideas.
+
+Build
+-----
+
+1. What must be durable
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Exactly three things: the current term, who you voted for, and the log. For
+each one, work out what goes wrong if it's lost across a crash. Write the
+answers in log.rs doc comments. They're the reason this phase exists.
+
+2. When it must be durable
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The rule is persist before you send anything that depends on it. For example,
+you must not grant a vote until the vote is on disk, and a follower must not
+acknowledge entries until they're on disk.
+
+In the pure-core design, that means Output::Persist comes before the related
+Output::Send in the returned list, and the shell (or simulator) must finish the
+persist step before carrying out later outputs. Decide whether the core:
+
+- (a) emits Persist outputs and relies on the shell to order them correctly, or
+- (b) calls a Storage-like trait directly and blocks until the write is
+  durable.
+
+(a) keeps the core pure. (b) is simpler. Either works, but know which one you
+picked and why.
+
+3. A durable LogStore
+~~~~~~~~~~~~~~~~~~~~~
+
+Options, from simplest to most realistic:
+
+1. Rewrite a single file with term, vote and the whole log on each change,
+   followed by fsync. This is slow but obviously correct, so it's a good first
+   version.
+2. Keep hard state (term and vote) in a small file that you atomically replace
+   (write a temp file, fsync it, rename it, fsync the directory), plus an
+   append-only entry log with per-record CRCs. Truncation can be a "truncate to
+   offset" record, or a rewrite.
+3. Reuse your Bitcask engine for the log. Think about what fits and what
+   doesn't: Raft needs ordered ranges and truncation of a suffix.
+
+Recovery questions to answer: what happens if a crash leaves a partial record
+at the end of the log? (Your Bitcask CRC handling already solves a version of
+this.)
+
+4. The simulator models crashes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Cluster::crash(id) throws away all volatile state, and the in-flight messages
+  to that node.
+- Cluster::restart(id) rebuilds the node from what was persisted. In the
+  simulator, "disk" can be an in-memory Vec that only receives what the node
+  explicitly persisted.
+- Crash between outputs. Let the simulator crash a node after carrying out only
+  some of the outputs from a step. That's where ordering bugs hide.
+
+Done when
+---------
+
+[ ] Every phase 2 invariant passes with random crashes and restarts added to
+    the chaos mix.
+[ ] A test that drops the persistence of voted_for finds a double vote, meaning
+    two leaders in one term. Like Figure 8 in phase 2, prove to yourself why it
+    matters.
+[ ] A test where a follower acknowledges before persisting, then crashes, finds
+    a lost committed entry.
+[ ] The durable LogStore passes the same unit tests as the in-memory one, and
+    recovers from a truncated or partial final record.
+
+Pitfalls
+--------
+
+- Persisting the commit index or the applied index as if they were required.
+  They aren't in Figure 2's persistent state. Work out why it's still safe
+  after a restart, and what the restarted node does with its state machine.
+  (Hint: replay from the log, or from a snapshot in phase 7.)
+- Only fsyncing the file and not the directory after creating or renaming
+  files.
+- Treating write as durable. It isn't until fsync returns.
+- Running fsync on the Raft thread for every entry. That's correct but slow.
+  Leave it for now; batching is in phase 7.
+
+Check your understanding
+------------------------
+
+- Construct a concrete scenario where losing voted_for leads to two leaders in
+  the same term.
+- Why is the commit index safe to recompute after a restart?
+- If a node's disk is wiped and it rejoins with an empty log under the same ID,
+  what can go wrong? (This is a real operational hazard in Raft deployments.)

@@ -1,5 +1,5 @@
 use crate::net::{
-    GetResponse, ListResponse, NetError, NetRead, NetWrite, RemoveResponse, Request, SetResponse,
+    Command, GetResult, ListResult, NetError, NetRead, NetWrite, RemoveResult, SetResult,
 };
 use serde::de::DeserializeOwned;
 use std::{net::SocketAddr, sync::Arc};
@@ -32,41 +32,41 @@ impl Client {
 
     /// Gets the string value of a given string key.
     pub fn get(&self, key: String) -> ClientResult<Option<String>> {
-        match self.call(Request::Get { key })? {
-            GetResponse::Ok(value) => Ok(value),
-            GetResponse::Err(e) => Err(ClientError::Server(e)),
+        match self.call(Command::Get { key })? {
+            GetResult::Ok(value) => Ok(value),
+            GetResult::Err(e) => Err(ClientError::Server(e)),
         }
     }
 
     /// Sets the value of a string key to a string.
     pub fn set(&self, key: String, value: String) -> ClientResult<()> {
-        match self.call(Request::Set { key, value })? {
-            SetResponse::Ok(()) => Ok(()),
-            SetResponse::Err(e) => Err(ClientError::Server(e)),
+        match self.call(Command::Set { key, value })? {
+            SetResult::Ok(()) => Ok(()),
+            SetResult::Err(e) => Err(ClientError::Server(e)),
         }
     }
 
     /// Remove a given key.
     pub fn remove(&self, key: String) -> ClientResult<()> {
-        match self.call(Request::Remove { key })? {
-            RemoveResponse::Ok(()) => Ok(()),
-            RemoveResponse::Err(e) => Err(ClientError::Server(e)),
+        match self.call(Command::Remove { key })? {
+            RemoveResult::Ok(()) => Ok(()),
+            RemoveResult::Err(e) => Err(ClientError::Server(e)),
         }
     }
 
     /// List all keys.
     pub fn list(&self) -> ClientResult<Vec<String>> {
-        match self.call(Request::List)? {
-            ListResponse::Ok(keys) => Ok(keys),
-            ListResponse::Err(e) => Err(ClientError::Server(e)),
+        match self.call(Command::List)? {
+            ListResult::Ok(keys) => Ok(keys),
+            ListResult::Err(e) => Err(ClientError::Server(e)),
         }
     }
 
-    fn call<R: DeserializeOwned>(&self, request: Request) -> ClientResult<R> {
+    fn call<R: DeserializeOwned>(&self, command: Command) -> ClientResult<R> {
         let mut conn = self.pool.get()?;
-        conn.write_msg(request)?;
-        let response: R = conn.read_msg()?;
+        conn.write_data(command)?;
+        let result: R = conn.read_data()?;
         conn.mark_healthy();
-        Ok(response)
+        Ok(result)
     }
 }

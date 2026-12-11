@@ -1,0 +1,100 @@
+RESOURCES
+=========
+
+Grouped by when you'll need them. The ⭐ items are essential, and the rest are
+for depth.
+
+Core Raft
+---------
+
+- ⭐ In Search of an Understandable Consensus Algorithm (Extended Version),
+  Ongaro & Ousterhout.
+  The Raft paper. Read the extended version: it includes Figure 2, cluster
+  membership and log compaction.
+  https://raft.github.io/raft.pdf
+- ⭐ Figure 2 of the paper: a one-page summary of all state and RPC rules. Print
+  it. Most phases come down to "implement this part of Figure 2 exactly."
+- ⭐ raft.github.io: an interactive visualization (RaftScope) plus links to
+  talks and implementations.
+  https://raft.github.io/
+- The Secret Lives of Data: Raft: an animated walkthrough. A good first ten
+  minutes before the paper.
+  http://thesecretlivesofdata.com/raft/
+- ⭐ Consensus: Bridging Theory and Practice, Diego Ongaro's PhD thesis.
+  It expands on the paper, with the details implementations actually need:
+  client interaction (ch. 6), membership changes (ch. 4), log compaction
+  (ch. 5) and PreVote (§9.6).
+  https://github.com/ongardie/dissertation
+- Raft TLA+ specification: the formal model behind the paper. Useful for
+  settling "is this allowed?" questions.
+  https://github.com/ongardie/raft.tla
+
+Implementation guides
+---------------------
+
+- ⭐ Students' Guide to Raft, Jon Gjengset.
+  Written by a 6.824 TA. It catalogues the bugs everyone writes. Read it before
+  phase 1 and again after phase 2.
+  https://thesquareplanet.com/blog/students-guide-to-raft/
+- MIT 6.5840 (formerly 6.824) Distributed Systems: the Raft labs, lecture notes
+  and the "Raft locking" and "Raft structure" advice docs are linked from the
+  course site. The labs are in Go, but the phase breakdown and test
+  descriptions apply here directly.
+  https://pdos.csail.mit.edu/6.824/
+- Distributed Systems lecture notes, Martin Kleppmann (Cambridge).
+  Concise background on time, broadcast, replication and consensus.
+  https://www.cl.cam.ac.uk/teaching/2122/ConcDisSys/dist-sys-notes.pdf
+- Designing Data-Intensive Applications, Martin Kleppmann, chapters 8–9.
+  Covers why distributed systems are hard, and linearizability versus other
+  consistency models.
+
+Reference implementations (read, don't copy)
+--------------------------------------------
+
+- etcd-io/raft (Go): the canonical "pure state machine" design that
+  architecture.txt follows. Look at the Ready struct and how the application
+  drives the node.
+  https://github.com/etcd-io/raft
+- tikv/raft-rs (Rust): a port of etcd's design. Useful for seeing those ideas
+  in Rust types.
+  https://github.com/tikv/raft-rs
+- openraft (Rust): an async, more opinionated design. A good contrast to the
+  sync approach here.
+  https://github.com/databendlabs/openraft
+
+Testing distributed systems
+---------------------------
+
+- ⭐ Maelstrom, Jepsen: runs your binary as a cluster node over stdin/stdout and
+  checks the results. Its lin-kv workload checks a linearizable key-value
+  store, which is exactly what smoldb becomes.
+  https://github.com/jepsen-io/maelstrom
+- Fly.io Gossip Glomers: guided distributed-systems challenges built on
+  Maelstrom. A gentle introduction to its protocol.
+  https://fly.io/dist-sys/
+- Jepsen consistency models: clear definitions of linearizability, sequential
+  consistency and the rest.
+  https://jepsen.io/consistency
+- Porcupine: a fast linearizability checker (Go). Read its README for how
+  history checking works, even if you write your own.
+  https://github.com/anishathalye/porcupine
+- "Testing Distributed Systems w/ Deterministic Simulation", Will Wilson
+  (FoundationDB), Strange Loop 2014. Search for the title. It's the talk that
+  popularized the simulator approach used in phase 1.
+
+Paxos (phase 7 reading)
+-----------------------
+
+- Paxos Made Simple, Leslie Lamport. Basic (single-decree) Paxos in about 11
+  pages.
+  https://lamport.azurewebsites.net/pubs/paxos-simple.pdf
+- Paxos vs Raft: Have we reached consensus on distributed consensus?, Howard &
+  Mortier.
+  Shows that the two algorithms differ mainly in how they elect a leader. It
+  makes more sense once you've built Raft.
+  https://arxiv.org/abs/2004.05074
+- Paxos Made Moderately Complex, van Renesse & Altinbuken. A complete
+  Multi-Paxos with pseudocode, which fills in what Paxos Made Simple leaves
+  out.
+- Paxos Made Live, Chandra, Griesemer & Redstone (Google). The engineering
+  realities of running Paxos in production (Chubby).

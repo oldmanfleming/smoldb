@@ -1,0 +1,131 @@
+PHASE 2: LOG REPLICATION AND COMMITMENT
+=======================================
+
+Goal
+----
+
+Leaders accept proposals, replicate them, and advance a commit index. Every
+node applies the same commands in the same order, through partitions and leader
+changes, and no committed entry is ever lost.
+
+Read first
+----------
+
+- Raft paper §5.3 (log replication), §5.4 (safety), especially §5.4.1 (the
+  election restriction) and §5.4.2 (committing entries from previous terms,
+  i.e. Figure 8)
+- Figure 2: the AppendEntries RPC box, State (commitIndex, lastApplied,
+  nextIndex[], matchIndex[]), and all of Rules for Servers
+- Students' Guide: the sections on the AppendEntries consistency check and
+  conflict handling. This is the second read-through, and it will make much
+  more sense now.
+
+Build
+-----
+
+1. The log
+~~~~~~~~~~
+
+An abstraction you can implement in memory now and on disk in phase 3:
+
+    trait LogStore {
+        fn last_index(&self) -> Index;
+        fn last_term(&self) -> Term;
+        fn term_at(&self, index: Index) -> Option<Term>;
+        fn entries(&self, from: Index, max: usize) -> Vec<Entry>;
+        fn append(&mut self, entries: &[Entry]);
+        fn truncate_from(&mut self, index: Index); // drop index.. (conflict resolution)
+    }
+
+Decide early: is the log 1-indexed, with index 0 meaning "nothing" (as in the
+paper)? Mixing 0- and 1-indexing is the most common bug source in this phase.
+Pick one convention and write it down in log.rs.
+
+2. RequestVote gets the election restriction
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Add the last log index and term fields to RequestVote, plus the "at least as
+up-to-date" voting check from §5.4.1.
+
+3. AppendEntries for real
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Leader side: for each follower, track the next index to send and the highest
+  index known to match. Work out from Figure 2 how each one moves on success
+  and on failure.
+- Follower side: the consistency check (prevLogIndex/prevLogTerm), deleting
+  conflicting entries, and appending new ones. Read the Figure 2 wording
+  carefully: "If an existing entry conflicts with a new one…". Only truncate on
+  an actual conflict, never just because a message arrived.
+- Commit index advancement on the leader: the majority rule, plus the
+  current-term restriction.
+- Commit index on the follower: learned from the leader's leaderCommit, bounded
+  by what the follower actually has.
+- Applying: emit Output::Apply for each newly committed entry, in order,
+  exactly once.
+
+4. A no-op on election
+~~~~~~~~~~~~~~~~~~~~~~
+
+When a node becomes leader, have it append a no-op entry in its own term. Work
+out why this helps: it's related to the commit restriction, and it's also what
+makes ReadIndex in phase 5 safe.
+
+5. Simulator upgrades
+~~~~~~~~~~~~~~~~~~~~~
+
+- Cluster::propose(cmd) routes to whichever node currently believes it's
+  leader, or to a random node so that rejections get exercised as well.
+- Track what each node has applied: applied: BTreeMap<NodeId, Vec<Entry>>.
+- More invariants (see below), checked after every step.
+
+Done when
+---------
+
+Over many seeds, with random partitions, heals, message loss and leader
+changes:
+
+[ ] Log matching: if two logs contain an entry with the same index and term,
+    the logs are identical up to that index.
+[ ] State machine safety: no two nodes ever apply different commands at the
+    same index. In other words, every node's applied sequence is a prefix of
+    the longest one.
+[ ] Leader completeness: once an entry is committed, every later leader has it
+    in its log.
+[ ] No lost commits: every proposal that was acknowledged as committed
+    eventually appears in every node's applied sequence once the network heals.
+[ ] Apply order matches log order with no gaps, and no entry is applied twice.
+[ ] The cluster recovers from a follower that missed thousands of entries (a
+    stress test for the nextIndex backoff).
+[ ] A test that reproduces the Figure 8 scenario fails if you remove the
+    current-term commit restriction, and passes with it. Prove to yourself that
+    the rule matters.
+
+Pitfalls
+--------
+
+- Truncating on any mismatch, not only on a real conflict. A delayed or
+  duplicated AppendEntries can then delete entries that are already committed.
+- Committing previous-term entries by counting replicas (Figure 8).
+- Off-by-one in prevLogIndex and the entries slice, especially at index 0 and
+  1.
+- Ignoring stale responses. An AppendEntriesResponse from an earlier term, or
+  one for an old nextIndex, must not move nextIndex or matchIndex backwards or
+  forwards incorrectly.
+- Decrementing nextIndex one step at a time works, but it's slow for far-behind
+  followers. The paper mentions an optimization using conflict term and index
+  hints; the Students' Guide spells it out. Add it after the simple version
+  passes.
+- Applying inside step before persisting (this matters in phase 3).
+
+Check your understanding
+------------------------
+
+- Why is it safe for a follower to accept entries from a leader and then have
+  some of them deleted later?
+- Walk through Figure 8 again. Which line of your code prevents the bad
+  outcome?
+- Why does the election restriction compare the last log term first and only
+  then the index?
+- Can a committed entry ever be truncated from any node's log? Can an
+  uncommitted entry be committed by a later leader without being re-sent?

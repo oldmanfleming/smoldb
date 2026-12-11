@@ -9,7 +9,7 @@ use thiserror::Error;
 use tracing::{debug, error, info, info_span};
 
 use crate::net::{
-    GetResponse, ListResponse, NetError, NetRead, NetWrite, RemoveResponse, Request, SetResponse,
+    Command, GetResult, ListResult, NetError, NetRead, NetWrite, RemoveResult, SetResult,
 };
 
 use super::storage::{Storage, StorageError};
@@ -153,44 +153,44 @@ impl Server {
 
     fn serve<S: Storage>(mut stream: TcpStream, storage: S) -> ServerResult<()> {
         loop {
-            let result = stream.read_msg::<Request>();
-            let request = match result {
+            let result = stream.read_data::<Command>();
+            let command = match result {
                 Ok(r) => r,
                 // if the connection was closed, we should not consider this an error.
                 Err(NetError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
 
                 Err(e) => return Err(e.into()),
             };
-            match request {
-                Request::Get { key } => {
+            match command {
+                Command::Get { key } => {
                     debug!("get {}", &key);
                     let response = match storage.get(key) {
-                        Ok(value) => GetResponse::Ok(value),
-                        Err(e) => GetResponse::Err(e.to_string()),
+                        Ok(value) => GetResult::Ok(value),
+                        Err(e) => GetResult::Err(e.to_string()),
                     };
-                    stream.write_msg(response)?;
+                    stream.write_data(response)?;
                 }
-                Request::Set { key, value } => {
+                Command::Set { key, value } => {
                     debug!("set {} {}", &key, &value);
                     let response = match storage.set(key, value) {
-                        Ok(()) => SetResponse::Ok(()),
-                        Err(e) => SetResponse::Err(e.to_string()),
+                        Ok(()) => SetResult::Ok(()),
+                        Err(e) => SetResult::Err(e.to_string()),
                     };
-                    stream.write_msg(response)?;
+                    stream.write_data(response)?;
                 }
-                Request::Remove { key } => {
+                Command::Remove { key } => {
                     debug!("remove {}", &key);
                     let response = match storage.remove(key) {
-                        Ok(()) => RemoveResponse::Ok(()),
-                        Err(e) => RemoveResponse::Err(e.to_string()),
+                        Ok(()) => RemoveResult::Ok(()),
+                        Err(e) => RemoveResult::Err(e.to_string()),
                     };
-                    stream.write_msg(response)?;
+                    stream.write_data(response)?;
                 }
-                Request::List => {
+                Command::List => {
                     debug!("list");
                     let keys = storage.list_keys();
-                    let response = ListResponse::Ok(keys);
-                    stream.write_msg(response)?;
+                    let response = ListResult::Ok(keys);
+                    stream.write_data(response)?;
                 }
             }
         }

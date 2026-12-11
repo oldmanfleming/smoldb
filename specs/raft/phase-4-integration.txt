@@ -1,0 +1,140 @@
+PHASE 4: SMOLDB INTEGRATION
+===========================
+
+Goal
+----
+
+Three smoldb processes on one machine form a cluster over TCP. Writes sent to
+the leader are replicated and applied to each node's Storage. Kill the leader
+and another node takes over.
+
+Read first
+----------
+
+- architecture.txt: the threading model and how existing smoldb pieces get
+  reused
+- etcd-io/raft README: the "Usage" section on how an application drives the
+  node loop. Compare it with your design.
+- Your own notes on the sync server: shutdown handles, thread-per-connection
+  and the multiplexer pattern all apply here.
+
+Build
+-----
+
+1. Configuration
+~~~~~~~~~~~~~~~~
+
+The CLI grows cluster flags. One possible shape:
+
+    smoldb --id 1 --addr 127.0.0.1:4001 --raft-addr 127.0.0.1:5001 \
+           --peers 2=127.0.0.1:5002,3=127.0.0.1:5003
+
+Decide:
+
+- Should client traffic and peer traffic use separate ports, or one port with a
+  message-type tag? (Separate ports are simpler to reason about and to
+  firewall.)
+- Where does each node keep its Raft data versus its Storage data? (For
+  example, separate subdirectories of the working directory.)
+
+2. The Raft thread (shell.rs)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A loop over an mpsc::Receiver<Input>:
+
+    enum Input {
+        Tick,
+        Peer { from: NodeId, msg: Message },
+        Propose { cmd: Command, reply: SyncSender<Result<Response, ProposeError>> },
+        Shutdown,
+    }
+
+For each input, call the matching core method and carry out the outputs in
+order: persist, then send, then apply and reply.
+
+The hard question is matching applies to waiting clients. propose returned an
+(index, term). Keep a map from index to (term, reply sender). When Apply(entry)
+arrives for that index:
+
+- if entry.term matches, the command you proposed was committed, so apply it to
+  Storage and reply with the result;
+- if the term differs, your entry was overwritten because leadership was lost,
+  so reply with an error.
+
+What should happen to every pending reply when this node steps down from
+leader?
+
+3. Transport (transport.rs)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Inbound: a listener on --raft-addr, with one reader thread per peer
+  connection that decodes Messages with your existing NetRead and pushes
+  Input::Peer onto the channel.
+- Outbound: one writer thread per peer, which owns a queue and a socket. It
+  reconnects with backoff on failure and drops messages it can't send (Raft
+  retries on its own, so a blocking or unbounded queue is the wrong choice).
+  The Raft thread must never block on a slow peer.
+- How does a reader know which NodeId it's talking to? (A handshake message
+  when the connection opens, or encoding from in every message.)
+- Message needs Serialize/Deserialize. Bincode and your existing framing are
+  enough.
+
+4. Ticker
+~~~~~~~~~
+
+A thread that sends Input::Tick every N ms. Choose the tick length and the
+timeout ranges so that heartbeat << election timeout. A useful rule of thumb
+from the paper: broadcast time ≪ election timeout ≪ mean time between failures.
+
+5. Client requests in the server
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Server::serve stops calling Storage directly for writes. It sends
+Input::Propose and blocks on the oneshot. For now, if the node isn't the
+leader, return an error. Phase 5 turns that into a redirect. Reads can still go
+to local Storage for now, but write down why that isn't linearizable; phase 5
+fixes it.
+
+6. Running a cluster
+~~~~~~~~~~~~~~~~~~~~
+
+Add a script, such as scripts/cluster.sh or a Procfile, that starts three nodes
+with separate directories and prints their logs with a per-node prefix.
+
+Done when
+---------
+
+[ ] Start three nodes: one becomes leader, visible in the logs as node{id=..
+    term=.. role=Leader}.
+[ ] smolcli set against the leader succeeds, and the key appears in every
+    node's Storage. Verify by temporarily reading from followers.
+[ ] Kill the leader process: a new leader is elected within about two election
+    timeouts, and writes against it succeed.
+[ ] Restart the killed node: it catches up and applies every entry it missed.
+[ ] Kill two of three nodes: writes fail or time out, and never report success.
+[ ] Graceful shutdown still works (the ShutdownHandle pattern, extended to the
+    Raft thread and transport threads).
+[ ] The phase 1–3 simulator tests still pass. The core didn't change to
+    accommodate I/O.
+
+Pitfalls
+--------
+
+- Holding a lock or doing a blocking send to a peer on the Raft thread. One
+  slow peer then stops heartbeats and triggers elections across the cluster.
+- Applying to Storage and replying out of order, or replying before the entry
+  is applied.
+- Never timing out client requests. If the leader is partitioned after
+  accepting a proposal, the client must not wait forever.
+- Port and data-directory collisions when running several nodes from one
+  working directory.
+
+Check your understanding
+------------------------
+
+- A client's set times out. Did the write happen? How could the client find
+  out? (This is the motivation for phase 5's deduplication.)
+- Why must outbound peer queues drop messages and not block or grow without
+  bound?
+- What's the minimum number of nodes that must be up for writes to succeed in a
+  3-node cluster? In a 5-node one? What about 4, and why is 4 a poor choice?

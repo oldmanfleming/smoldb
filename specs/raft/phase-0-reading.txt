@@ -1,0 +1,49 @@
+PHASE 0: READING
+================
+
+Goal
+----
+
+Understand Raft well enough to explain it without notes before you write any
+code. See resources.txt for links.
+
+Read, in order
+--------------
+
+1. The Secret Lives of Data: Raft (about 10 minutes): the overall intuition.
+2. The extended Raft paper, §1–5: the algorithm itself. Skim §6–7 (membership,
+   log compaction) for now; they come back in phase 7.
+3. Figure 2: read it three times. On the third pass, match every line to the
+   paper section that justifies it.
+4. Play with RaftScope on raft.github.io: stop the leader, partition nodes, and
+   watch terms climb.
+5. The Students' Guide to Raft: once now, and again after phase 2, when it will
+   make much more sense.
+6. (Optional) The Raft thesis, chapter 3: the same material as the paper, in
+   more detail.
+
+Exercises (on paper, not in code)
+---------------------------------
+
+- Draw the follower → candidate → leader state diagram, including every
+  transition back to follower and what triggers it.
+- For Figure 8 of the paper, write down the sequence of events in your own
+  words and explain exactly which rule prevents the committed entry from being
+  lost.
+- Pick a five-node cluster and a partition that splits it 2/3. Walk through
+  what each side does, then heal the partition and walk through what happens
+  next.
+
+Check your understanding
+------------------------
+
+- Why is a majority quorum enough to guarantee that any two quorums share a
+  node? Why does that property matter for both elections and commitment?
+- What is a term, and why does every message carry one? What does a node do
+  when it sees a higher term? And a lower one?
+- What does the "election restriction" (§5.4.1) guarantee? Which field in
+  RequestVote enforces it?
+- Why does a leader never overwrite or delete entries in its own log?
+- What's the difference between an entry being replicated on a majority and
+  being committed? (Hint: Figure 8.)
+- Why are election timeouts randomized? What goes wrong if they're all equal?

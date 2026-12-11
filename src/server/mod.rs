@@ -1,3 +1,4 @@
+mod raft;
 mod server;
 mod storage;
 

@@ -20,8 +20,8 @@ pub enum NetError {
 
 pub type NetResult<T> = std::result::Result<T, NetError>;
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum Request {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Command {
     Get { key: String },
     Set { key: String, value: String },
     Remove { key: String },
@@ -29,25 +29,25 @@ pub enum Request {
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum GetResponse {
+pub enum GetResult {
     Ok(Option<String>),
     Err(String),
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum SetResponse {
+pub enum SetResult {
     Ok(()),
     Err(String),
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum RemoveResponse {
+pub enum RemoveResult {
     Ok(()),
     Err(String),
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum ListResponse {
+pub enum ListResult {
     Ok(Vec<String>),
     Err(String),
 }
@@ -60,16 +60,16 @@ pub fn open_connection(addr: SocketAddr) -> NetResult<TcpStream> {
 
 /// Helper trait for interacting with a tcp stream using the defined network protocol.
 pub trait NetRead {
-    fn read_msg<E: DeserializeOwned>(&mut self) -> NetResult<E>;
+    fn read_data<E: DeserializeOwned>(&mut self) -> NetResult<E>;
 }
 
 /// Helper trait for interacting with a tcp stream using the defined network protocol.
 pub trait NetWrite {
-    fn write_msg<E: Serialize>(&mut self, request: E) -> NetResult<()>;
+    fn write_data<E: Serialize>(&mut self, command: E) -> NetResult<()>;
 }
 
 impl<R: Read> NetRead for R {
-    fn read_msg<E: DeserializeOwned>(&mut self) -> NetResult<E> {
+    fn read_data<E: DeserializeOwned>(&mut self) -> NetResult<E> {
         let len = self.read_u32::<BigEndian>()?;
         let mut buffer = vec![0u8; len as usize];
         self.read_exact(&mut buffer)?;
@@ -78,7 +78,7 @@ impl<R: Read> NetRead for R {
 }
 
 impl<W: Write> NetWrite for W {
-    fn write_msg<E: Serialize>(&mut self, msg: E) -> NetResult<()> {
+    fn write_data<E: Serialize>(&mut self, msg: E) -> NetResult<()> {
         let ser = bincode::serialize(&msg)?;
         let len = u32::try_from(ser.len())
             .map_err(|_| NetError::Unexpected("message too large".into()))?;
@@ -96,16 +96,16 @@ mod tests {
 
     #[test]
     fn test_round_trip() {
-        let msg = Request::Set {
+        let msg = Command::Set {
             key: "k".into(),
             value: "v".into(),
         };
 
         let mut buf = Vec::new();
-        buf.write_msg(&msg).unwrap();
+        buf.write_data(&msg).unwrap();
 
         let mut reader = &buf[..];
-        let decoded: Request = reader.read_msg().unwrap();
+        let decoded: Command = reader.read_data().unwrap();
         assert_eq!(decoded, msg);
         assert!(reader.is_empty(), "found extra bytes");
     }
@@ -113,19 +113,19 @@ mod tests {
     #[test]
     fn multiple_frames() {
         let mut buf = Vec::new();
-        buf.write_msg(Request::Get { key: "a".into() }).unwrap();
-        buf.write_msg(Request::List).unwrap();
-        buf.write_msg(Request::Remove { key: "b".into() }).unwrap();
+        buf.write_data(Command::Get { key: "a".into() }).unwrap();
+        buf.write_data(Command::List).unwrap();
+        buf.write_data(Command::Remove { key: "b".into() }).unwrap();
 
         let mut r = &buf[..];
         assert_eq!(
-            r.read_msg::<Request>().unwrap(),
-            Request::Get { key: "a".into() }
+            r.read_data::<Command>().unwrap(),
+            Command::Get { key: "a".into() }
         );
-        assert_eq!(r.read_msg::<Request>().unwrap(), Request::List);
+        assert_eq!(r.read_data::<Command>().unwrap(), Command::List);
         assert_eq!(
-            r.read_msg::<Request>().unwrap(),
-            Request::Remove { key: "b".into() }
+            r.read_data::<Command>().unwrap(),
+            Command::Remove { key: "b".into() }
         );
         assert!(r.is_empty());
     }
@@ -133,9 +133,9 @@ mod tests {
     #[test]
     fn wire_format_is_u32_be_length_prefix() {
         let mut buf = Vec::new();
-        buf.write_msg(Request::List).unwrap();
+        buf.write_data(Command::List).unwrap();
 
-        let body = bincode::serialize(&Request::List).unwrap();
+        let body = bincode::serialize(&Command::List).unwrap();
         assert_eq!(&buf[..4], &(body.len() as u32).to_be_bytes());
         assert_eq!(&buf[4..], &body[..]);
     }
@@ -143,11 +143,11 @@ mod tests {
     #[test]
     fn eof_and_truncation_are_errors() {
         let mut empty: &[u8] = &[];
-        assert!(empty.read_msg::<Request>().is_err());
+        assert!(empty.read_data::<Command>().is_err());
 
         let mut buf = Vec::new();
-        buf.write_msg(Request::Get { key: "abc".into() }).unwrap();
+        buf.write_data(Command::Get { key: "abc".into() }).unwrap();
         let mut truncated = &buf[..buf.len() - 1];
-        assert!(truncated.read_msg::<Request>().is_err());
+        assert!(truncated.read_data::<Command>().is_err());
     }
 }

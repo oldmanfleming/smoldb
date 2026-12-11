@@ -1,0 +1,84 @@
+PHASE 6: FAULT TESTING
+======================
+
+Goal
+----
+
+Evidence beyond unit tests that the cluster is correct under faults: recorded
+histories of operations, checked for linearizability.
+
+Read first
+----------
+
+- Jepsen: the linearizability page, and any one Jepsen analysis of a real
+  database (for example etcd or Redis-Raft) to see how real bugs show up
+- Porcupine's README, for how linearizability checking works
+- Maelstrom docs: doc/ in the repo, especially the protocol and the lin-kv
+  workload
+
+Build
+-----
+
+Pick one track, or both.
+
+Track A: Linearizability checking in the simulator
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Have the simulator's clients record a history: for each operation, the invoke
+  time, completion time (or "unknown" if it timed out), the operation and its
+  result.
+- Write a checker for single-key registers. For a small history, an exhaustive
+  search over orderings that respect real time is enough: keep histories short
+  and check many seeds. Porcupine's approach, partitioning by key, is the main
+  way to make it scale.
+- Feed it histories from chaos runs: partitions, crashes and message loss, as
+  in phases 1–3.
+
+Track B: Maelstrom lin-kv
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Maelstrom starts your binary N times and talks JSON over stdin/stdout. It
+  simulates the network, injects partitions, and checks the results with
+  Jepsen's checker.
+- Write a small adapter binary, for example src/bin/smoldb-maelstrom.rs, that
+  turns Maelstrom's messages into calls on your Raft shell, with the TCP
+  transport swapped for a stdin/stdout transport. If phase 4 kept transport
+  behind an interface, this should be a contained change.
+- Work through the Gossip Glomers challenges first if Maelstrom's protocol is
+  new to you.
+
+Either track: chaos against real processes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- A script that runs a 5-node cluster while a load generator issues reads and
+  writes, and periodically kills or pauses (kill -STOP/-CONT) random nodes.
+- A pause is nastier than a crash: the paused node wakes up believing it's
+  still leader. That's the scenario where an unsafe read path fails.
+
+Done when
+---------
+
+[ ] Thousands of chaos runs pass the linearizability checker with no
+    violations.
+[ ] Your checker catches injected bugs. Remove the Figure 8 rule, serve reads
+    locally, or skip persisting voted_for, and confirm that the checker finds a
+    violation. A checker that has never failed hasn't shown that it can.
+[ ] (Track B) maelstrom test -w lin-kv --node-count 3 --concurrency 4n
+    --nemesis partition passes. Check the Maelstrom docs for the current flags.
+
+Pitfalls
+--------
+
+- Treating timed-out operations as failed. Their effect is unknown, and they
+  may have taken effect. A checker that assumes they failed will report false
+  violations.
+- Histories that are too long for an exhaustive checker. Keep them short and
+  run more seeds.
+
+Check your understanding
+------------------------
+
+- Why must a linearizability checker consider every possible ordering of
+  concurrent operations, not just the order in which responses arrived?
+- What kinds of bugs can a real-process chaos test find that the simulator
+  can't, and the other way around?

@@ -1,0 +1,103 @@
+PHASE 5: CLIENT SEMANTICS
+=========================
+
+Goal
+----
+
+Clients talk to any node and reach the leader on their own. Reads and writes
+are linearizable, and retried commands are applied at most once.
+
+Read first
+----------
+
+- ⭐ Raft thesis chapter 6 (client interaction): §6.1 finding the leader, §6.3
+  linearizable semantics and sessions, §6.4 read-only queries (ReadIndex and
+  leases)
+- Raft paper §8 (client interaction), the short version
+- Jepsen's consistency models page on linearizability
+  (https://jepsen.io/consistency/models/linearizable)
+
+Build
+-----
+
+1. Leader discovery and redirects
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Responses gain a variant along the lines of NotLeader { leader_hint:
+  Option<NodeId or address> }.
+- Client takes a list of addresses. It remembers the last known leader, follows
+  hints, and otherwise tries the other nodes with backoff.
+- How does this interact with your connection Pool? It could be one pool per
+  node, or a pool that's re-pointed at the current leader. Consider which
+  connections should survive a leader change.
+
+2. Linearizable reads
+~~~~~~~~~~~~~~~~~~~~~
+
+Reading from local Storage on any node, or even on the leader, can return stale
+data. Implement these in order and understand why each is correct:
+
+1. Reads through the log. Propose the read as a log entry and answer it when
+   it's applied. This is simple and obviously linearizable, but every read
+   costs a replication round trip and a disk write.
+2. ReadIndex (thesis §6.4): the leader records its commit index, confirms it's
+   still leader with a heartbeat round to a majority, waits until it has
+   applied up to that index, then reads locally. This involves no disk writes.
+   Find out why the no-op from phase 2 is required for this to be correct.
+3. (Optional, phase 7) Lease-based reads, and why they depend on bounded clock
+   drift.
+
+Add a benchmark comparing (1) and (2), using your existing criterion harness.
+
+3. At-most-once writes (sessions)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Retries are unavoidable: timeouts, leader changes, a dropped response. Without
+deduplication, a retried command can be applied twice. In smoldb, a retried
+remove returns KeyNotFound even though the first attempt succeeded.
+
+Implement client sessions as described in thesis §6.3:
+
+- Each client has a unique client ID, and numbers its requests with an
+  increasing sequence number.
+- The state machine (not the leader) tracks the latest sequence number applied
+  for each client and the response it produced. Duplicates return the cached
+  response without being applied again.
+- Work out why this state must be part of the replicated state machine, and
+  what that implies for snapshots in phase 7.
+
+Questions to answer: when can a client's session state be discarded? What
+happens if it's discarded too early?
+
+Done when
+---------
+
+[ ] A client configured with all three addresses keeps working while you kill
+    and restart leaders, possibly with brief errors during an election but no
+    wrong answers.
+[ ] A test (simulator or real cluster) shows a stale read with local follower
+    reads, and shows that it can't happen with ReadIndex.
+[ ] A test that drops the response to a remove and retries it gets the original
+    success, not KeyNotFound.
+[ ] A deposed leader that's still partitioned from the rest can't serve a
+    successful linearizable read.
+
+Pitfalls
+--------
+
+- Serving reads on the leader without confirming leadership. A partitioned old
+  leader still believes it's leader until its term is superseded.
+- Deduplicating in the leader's memory instead of in the replicated state
+  machine. It's lost on failover.
+- The client retrying forever with no backoff, causing a thundering herd during
+  elections.
+
+Check your understanding
+------------------------
+
+- Define linearizability in one sentence. Give an example history that's
+  sequentially consistent but not linearizable.
+- Why does ReadIndex need a heartbeat round, when the leader already knows its
+  commit index?
+- What clock assumption do lease reads make, and what goes wrong if the
+  assumption fails?
