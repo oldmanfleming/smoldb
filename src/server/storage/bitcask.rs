@@ -375,12 +375,12 @@ impl Clone for Reader {
     }
 }
 
-fn log_path(path: &Path, gen: &u64) -> PathBuf {
-    path.join(format!("{}.log", gen))
+fn log_path(path: &Path, r#gen: &u64) -> PathBuf {
+    path.join(format!("{}.log", r#gen))
 }
 
-fn hint_path(path: &Path, gen: &u64) -> PathBuf {
-    path.join(format!("{}.hint", gen))
+fn hint_path(path: &Path, r#gen: &u64) -> PathBuf {
+    path.join(format!("{}.hint", r#gen))
 }
 
 // Write a key/value pair to the given writer in the bitcask format.
