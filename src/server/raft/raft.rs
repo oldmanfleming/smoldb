@@ -1,4 +1,4 @@
-use std::{array::from_fn, collections::HashSet, fmt::{Debug, Display}, ops::Range};
+use std::{array::from_fn, collections::{HashMap, HashSet}, fmt::{Debug, Display}, ops::Range};
 
 use rand::{rngs::ChaCha8Rng, RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -109,22 +109,18 @@ pub struct RaftNode {
     id: NodeId,
     term: Term,
     role: Role,
-    peers: Vec<NodeId>,
+    peers: HashSet<NodeId>,
     log: Vec<Entry>,
     /// Term of the highest log entry known to be commited.
-    commit_term: Term,
-    /// Index of highest log entry known to be committed.
     commit_index: Index,
-    /// Term of highest log entry applied.
-    last_applied_term: Term,
-    /// Index of highest log entry applied.
+    /// Index of highest log entry applied (and committed).
     last_applied_index: Index,
-    /// For each server, index of highest log entry to send to that server.
+    /// Index of highest log entry to send to that node.
     /// Only maintained by leaders.
-    next_index: Option<Vec<Index>>,
-    /// For each server, index of highest log entry known to be replicated on server.
+    next_index: Option<HashMap<NodeId, Index>>,
+    /// Index of highest log entry known to be replicated on node.
     /// Only maintained by leaders.
-    match_index: Option<Vec<Index>>,
+    match_index: Option<HashMap<NodeId, Index>>,
     /// candidated id that received vote in current term
     voted_for: Option<NodeId>,
     /// Votes received from requested nodes during leader election
@@ -150,7 +146,7 @@ pub struct RaftNode {
 impl RaftNode {
     pub fn new(
         id: NodeId,
-        peers: Vec<NodeId>,
+        peers: HashSet<NodeId>,
         seed: [u8; 32],
         timeout_range: Range<Tick>,
         heartbeat_interval: Tick,
@@ -163,9 +159,7 @@ impl RaftNode {
             role: Follower,
             peers,
             log: vec![],
-            commit_term: 0,
             commit_index: 0,
-            last_applied_term: 0,
             last_applied_index: 0,
             next_index: None,
             match_index: None,
@@ -188,6 +182,8 @@ impl RaftNode {
         match self.role {
             Role::Leader => {
                 if self.timer >= self.heartbeat_deadline {
+                    let (prev_term, prev_index) = self.get_last_log_info();
+                    info!("sending heartbeat at log {} {}", prev_term, prev_index);
                     self.heartbeat_deadline = self.timer + self.heartbeat_interval;
                     for peer in self.peers.iter() {
                         results.push(Output::Send(Message {
@@ -195,20 +191,24 @@ impl RaftNode {
                             to: *peer,
                             term: self.term,
                             body: Body::AppendEntries {
-                                prev_term: self.last_applied_term,
-                                prev_index: self.last_applied_index,
+                                prev_term,
+                                prev_index,
                                 leader_commit: self.commit_index,
                                 entries: vec![],
                             },
                         }))
                     }
                 }
-                // TODO: Do we check next indexes of followers against last applied indexes here and send missing entries?
-                // TODO: Do we commit anything that can be commited here?
+                // TODO: Catchup
+                // - Do we check next indexes of followers against last applied indexes here and send missing entries?
+                // TODO: Committing
+                // - Do we check if anything can be commited here?
+                // - Do followers always consider appends as commited?
             }
             Role::Follower | Role::Candidate => {
                 if self.timer >= self.election_deadline {
-                    info!("beginning election for term {} at commit {} {}", self.term + 1, self.commit_term, self.commit_index);
+                   let (last_term, last_index) = self.get_last_log_info();
+                    info!("beginning election for term {} at log {} {}", self.term + 1, last_term, last_index);
                     self.term += 1;
                     self.role = Role::Candidate;
                     self.received_votes = HashSet::from([self.id]);
@@ -220,8 +220,8 @@ impl RaftNode {
                             to: *peer,
                             term: self.term,
                             body: Body::RequestVote {
-                                last_term: self.commit_term,
-                                last_index: self.commit_index,
+                                last_term,
+                                last_index,
                             },
                         }))
                     }
@@ -236,11 +236,11 @@ impl RaftNode {
         let Message {
             from,
             to,
-            term,
+            term: sender_term,
             body,
         } = msg;
 
-        let span = info_span!("step", id = %self.id, from_id = %msg.from);
+        let span = info_span!("step", id = %self.id, role = %self.role, sender_id = %msg.from, term = %self.term, sender_term = %sender_term);
         let _guard = span.enter();
 
         assert!(
@@ -253,11 +253,11 @@ impl RaftNode {
         let mut outputs = vec![];
         match body {
             Body::RequestVote {
-                last_term,
-                last_index,
+                last_term: sender_last_term,
+                last_index: sender_last_index,
             } => {
-                if term < self.term {
-                   info!("received vote request from candidate with lower term {}", term);
+                if sender_term < self.term {
+                   info!("received vote request from candidate with lower term {}", sender_term);
                     outputs.push(Output::Send(Message {
                         from: self.id,
                         to: from,
@@ -283,8 +283,9 @@ impl RaftNode {
                     }));
                     return outputs;
                 }
-                if last_term < self.last_applied_term || last_index < self.last_applied_index {
-                    info!("received vote request, but candidate log is behind. Candidate: {} {} Receiver: {} {}", last_term, last_index, self.commit_term, self.commit_index);
+                let (recvr_last_term, recvr_last_index) = self.get_last_log_info();
+                if sender_last_term < recvr_last_term || sender_last_index < recvr_last_index {
+                    info!("received vote request, but candidate log is behind. Candidate: {} {} Receiver: {} {}", sender_last_term, sender_last_index, recvr_last_term, recvr_last_index);
                     outputs.push(Output::Send(Message {
                         from: self.id,
                         to: from,
@@ -296,7 +297,7 @@ impl RaftNode {
                     // TODO: Do we send catchup entries to followers here?
                     return outputs;
                 }
-                self.term = term;
+                self.term = sender_term;
                 outputs.push(Output::Send(Message {
                     from: self.id,
                     to: from,
@@ -306,25 +307,31 @@ impl RaftNode {
             }
             Body::RequestVoteResponse { result } => match (self.role, result) {
                 (Role::Candidate, Ok(())) => {
-                    if term != self.term {
+                    if sender_term != self.term {
                         info!(
                             "received vote, but term is not consistent with my term: {} {}",
-                            self.term, term
+                            self.term, sender_term
                         );
                         return outputs;
                     }
+
+                    info!("vote request granted");
                     self.received_votes.insert(from);
-                    if self.received_votes.len() > self.peers.len() / 2 {
-                        self.role = Role::Leader;
-                        self.heartbeat_deadline = self.timer; // if we become leader, we should try to heartbeat as quickly as possible.
+
+                    if self.received_votes.len() <= self.peers.len() / 2 {
+                      info!("not enough votes to become leader {} / {}", self.received_votes.len(), self.peers.len());
+                      return outputs;
                     }
-                    todo!(); // ???
+
+                    info!("received enough votes to become leader {} / {}", self.received_votes.len(), self.peers.len());
+                    self.role = Role::Leader;
+                    self.heartbeat_deadline = self.timer; // heartbeat immediatly on next tick (or should we just heartbeat here?)
                 }
                 (Role::Candidate, Err(e)) => {
-                    todo!();
+                    info!("vote request was rejected: {:?}", e);
                 }
-                (_, _) => {
-                    todo!(); // do nothing?
+                (_, r) => {
+                    info!("received vote response, but was not candidate: {:?}", r);
                 }
             },
             Body::AppendEntries {
@@ -341,6 +348,13 @@ impl RaftNode {
         }
 
         outputs
+    }
+
+    fn get_last_log_info(&mut self) -> (Term, Index) {
+        let last_log_entry = self.log.last();
+        let last_term = last_log_entry.map(|x| x.term).unwrap_or(0);
+        let last_index = last_log_entry.map(|x| x.index).unwrap_or(0);
+        (last_term, last_index)
     }
 
     pub fn propose(&mut self, cmd: Command) -> Result<(Index, Term, Vec<Output>), ProposeError> {
