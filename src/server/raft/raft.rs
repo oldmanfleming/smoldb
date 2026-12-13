@@ -1,6 +1,11 @@
-use std::{array::from_fn, collections::{HashMap, HashSet}, fmt::{Debug, Display}, ops::Range};
+use std::{
+    array::from_fn,
+    collections::{HashMap, HashSet},
+    fmt::{Debug, Display},
+    ops::Range,
+};
 
-use rand::{rngs::ChaCha8Rng, RngExt, SeedableRng};
+use rand::{RngExt, SeedableRng, rngs::ChaCha8Rng};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, info_span};
@@ -27,7 +32,7 @@ impl Display for Role {
         let text = match self {
             Self::Follower => "Follower",
             Self::Candidate => "Candidate",
-            Self::Leader => "Leader"
+            Self::Leader => "Leader",
         };
         write!(f, "{text}")
     }
@@ -207,13 +212,19 @@ impl RaftNode {
             }
             Role::Follower | Role::Candidate => {
                 if self.timer >= self.election_deadline {
-                   let (last_term, last_index) = self.get_last_log_info();
-                    info!("beginning election for term {} at log {} {}", self.term + 1, last_term, last_index);
+                    let (last_term, last_index) = self.get_last_log_info();
+                    info!(
+                        "beginning election for term {} at log {} {}",
+                        self.term + 1,
+                        last_term,
+                        last_index
+                    );
                     self.term += 1;
                     self.role = Role::Candidate;
                     self.received_votes = HashSet::from([self.id]);
                     self.voted_for = None;
-                    self.election_deadline = self.timer + self.rng.random_range(self.timeout_range.clone());
+                    self.election_deadline =
+                        self.timer + self.rng.random_range(self.timeout_range.clone());
                     for peer in self.peers.iter() {
                         results.push(Output::Send(Message {
                             from: self.id,
@@ -257,7 +268,10 @@ impl RaftNode {
                 last_index: sender_last_index,
             } => {
                 if sender_term < self.term {
-                   info!("received vote request from candidate with lower term {}", sender_term);
+                    info!(
+                        "received vote request from candidate with lower term {}",
+                        sender_term
+                    );
                     outputs.push(Output::Send(Message {
                         from: self.id,
                         to: from,
@@ -268,7 +282,9 @@ impl RaftNode {
                     }));
                     return outputs;
                 }
-                if let Some(voted_for) = self.voted_for && voted_for != from {
+                if let Some(voted_for) = self.voted_for
+                    && voted_for != from
+                {
                     info!(
                         "received vote request for candidate {}, but already voted for candidate {}",
                         from, voted_for
@@ -285,13 +301,18 @@ impl RaftNode {
                 }
                 let (recvr_last_term, recvr_last_index) = self.get_last_log_info();
                 if sender_last_term < recvr_last_term || sender_last_index < recvr_last_index {
-                    info!("received vote request, but candidate log is behind. Candidate: {} {} Receiver: {} {}", sender_last_term, sender_last_index, recvr_last_term, recvr_last_index);
+                    info!(
+                        "received vote request, but candidate log is behind. Candidate: {} {} Receiver: {} {}",
+                        sender_last_term, sender_last_index, recvr_last_term, recvr_last_index
+                    );
                     outputs.push(Output::Send(Message {
                         from: self.id,
                         to: from,
                         term: self.term,
                         body: Body::RequestVoteResponse {
-                            result: Err(VoteReject::LogBehind { last_index: self.commit_index }),
+                            result: Err(VoteReject::LogBehind {
+                                last_index: self.commit_index,
+                            }),
                         },
                     }));
                     // TODO: Do we send catchup entries to followers here?
@@ -319,11 +340,19 @@ impl RaftNode {
                     self.received_votes.insert(from);
 
                     if self.received_votes.len() <= self.peers.len() / 2 {
-                      info!("not enough votes to become leader {} / {}", self.received_votes.len(), self.peers.len());
-                      return outputs;
+                        info!(
+                            "not enough votes to become leader {} / {}",
+                            self.received_votes.len(),
+                            self.peers.len()
+                        );
+                        return outputs;
                     }
 
-                    info!("received enough votes to become leader {} / {}", self.received_votes.len(), self.peers.len());
+                    info!(
+                        "received enough votes to become leader {} / {}",
+                        self.received_votes.len(),
+                        self.peers.len()
+                    );
                     self.role = Role::Leader;
                     self.heartbeat_deadline = self.timer; // heartbeat immediatly on next tick (or should we just heartbeat here?)
                 }
