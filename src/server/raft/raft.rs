@@ -1,5 +1,4 @@
 use std::{
-    array::from_fn,
     collections::{HashMap, HashSet},
     fmt::{Debug, Display},
     ops::Range,
@@ -8,12 +7,9 @@ use std::{
 use rand::{RngExt, SeedableRng, rngs::ChaCha8Rng};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::{info, info_span};
+use tracing::{info, instrument};
 
-use crate::{
-    net::Command,
-    server::raft::Role::{Candidate, Follower},
-};
+use crate::net::Command;
 
 pub type NodeId = u64;
 pub type Term = u64;
@@ -56,15 +52,13 @@ pub struct Message {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Body {
     RequestVote {
-        last_term: Term,
-        last_index: Index,
+        last_id: Option<LogId>,
     },
     RequestVoteResponse {
         result: Result<(), VoteReject>,
     },
     AppendEntries {
-        prev_term: Term,
-        prev_index: Index,
+        previous_id: Option<LogId>,
         leader_commit: Index,
         entries: Vec<Entry>,
     },
@@ -115,7 +109,7 @@ pub struct RaftNode {
     term: Term,
     role: Role,
     peers: HashSet<NodeId>,
-    log: Vec<Entry>,
+    log: Log,
     /// Term of the highest log entry known to be commited.
     commit_index: Index,
     /// Index of highest log entry applied (and committed).
@@ -161,9 +155,9 @@ impl RaftNode {
         Self {
             id,
             term: 0,
-            role: Follower,
+            role: Role::Follower,
             peers,
-            log: vec![],
+            log: Log::new(),
             commit_index: 0,
             last_applied_index: 0,
             next_index: None,
@@ -179,16 +173,14 @@ impl RaftNode {
         }
     }
 
+    #[instrument(skip_all, fields(id = self.id, role = %self.role, term = self.term))]
     pub fn tick(&mut self) -> Vec<Output> {
-        let span = info_span!("tick", id = %self.id, term = %self.term, role = %self.role);
-        let _guard = span.enter();
-
         let mut results = Vec::new();
         match self.role {
             Role::Leader => {
                 if self.timer >= self.heartbeat_deadline {
-                    let (prev_term, prev_index) = self.get_last_log_info();
-                    info!("sending heartbeat at log {} {}", prev_term, prev_index);
+                    let previous_id = self.log.last_id();
+                    info!("sending heartbeat at log {:?}", previous_id);
                     self.heartbeat_deadline = self.timer + self.heartbeat_interval;
                     for peer in self.peers.iter() {
                         results.push(Output::Send(Message {
@@ -196,8 +188,7 @@ impl RaftNode {
                             to: *peer,
                             term: self.term,
                             body: Body::AppendEntries {
-                                prev_term,
-                                prev_index,
+                                previous_id,
                                 leader_commit: self.commit_index,
                                 entries: vec![],
                             },
@@ -212,12 +203,11 @@ impl RaftNode {
             }
             Role::Follower | Role::Candidate => {
                 if self.timer >= self.election_deadline {
-                    let (last_term, last_index) = self.get_last_log_info();
+                    let last_id = self.log.last_id();
                     info!(
-                        "beginning election for term {} at log {} {}",
+                        "beginning election for term {} at log {:?}",
                         self.term + 1,
-                        last_term,
-                        last_index
+                        last_id,
                     );
                     self.term += 1;
                     self.role = Role::Candidate;
@@ -230,10 +220,7 @@ impl RaftNode {
                             from: self.id,
                             to: *peer,
                             term: self.term,
-                            body: Body::RequestVote {
-                                last_term,
-                                last_index,
-                            },
+                            body: Body::RequestVote { last_id },
                         }))
                     }
                 }
@@ -243,16 +230,14 @@ impl RaftNode {
         results
     }
 
+    #[instrument(skip_all, fields(id = self.id, role = %self.role, term = self.term, sender_id = msg.from, sender_term = msg.term))]
     pub fn step(&mut self, msg: Message) -> Vec<Output> {
         let Message {
-            from,
+            from: sender_id,
             to,
             term: sender_term,
             body,
         } = msg;
-
-        let span = info_span!("step", id = %self.id, role = %self.role, sender_id = %msg.from, term = %self.term, sender_term = %sender_term);
-        let _guard = span.enter();
 
         assert!(
             to == self.id,
@@ -264,108 +249,13 @@ impl RaftNode {
         let mut outputs = vec![];
         match body {
             Body::RequestVote {
-                last_term: sender_last_term,
-                last_index: sender_last_index,
-            } => {
-                if sender_term < self.term {
-                    info!(
-                        "received vote request from candidate with lower term {}",
-                        sender_term
-                    );
-                    outputs.push(Output::Send(Message {
-                        from: self.id,
-                        to: from,
-                        term: self.term,
-                        body: Body::RequestVoteResponse {
-                            result: Err(VoteReject::StaleTerm),
-                        },
-                    }));
-                    return outputs;
-                }
-                if let Some(voted_for) = self.voted_for
-                    && voted_for != from
-                {
-                    info!(
-                        "received vote request for candidate {}, but already voted for candidate {}",
-                        from, voted_for
-                    );
-                    outputs.push(Output::Send(Message {
-                        from: self.id,
-                        to: from,
-                        term: self.term,
-                        body: Body::RequestVoteResponse {
-                            result: Err(VoteReject::AlreadyVoted),
-                        },
-                    }));
-                    return outputs;
-                }
-                let (recvr_last_term, recvr_last_index) = self.get_last_log_info();
-                if sender_last_term < recvr_last_term || sender_last_index < recvr_last_index {
-                    info!(
-                        "received vote request, but candidate log is behind. Candidate: {} {} Receiver: {} {}",
-                        sender_last_term, sender_last_index, recvr_last_term, recvr_last_index
-                    );
-                    outputs.push(Output::Send(Message {
-                        from: self.id,
-                        to: from,
-                        term: self.term,
-                        body: Body::RequestVoteResponse {
-                            result: Err(VoteReject::LogBehind {
-                                last_index: self.commit_index,
-                            }),
-                        },
-                    }));
-                    // TODO: Do we send catchup entries to followers here?
-                    return outputs;
-                }
-                self.term = sender_term;
-                outputs.push(Output::Send(Message {
-                    from: self.id,
-                    to: from,
-                    term: self.term,
-                    body: Body::RequestVoteResponse { result: Ok(()) },
-                }))
+                last_id: sender_last_id,
+            } => self.handle_vote_request(&mut outputs, sender_id, sender_term, sender_last_id),
+            Body::RequestVoteResponse { result } => {
+                self.handle_vote_response(sender_id, sender_term, result)
             }
-            Body::RequestVoteResponse { result } => match (self.role, result) {
-                (Role::Candidate, Ok(())) => {
-                    if sender_term != self.term {
-                        info!(
-                            "received vote, but term is not consistent with my term: {} {}",
-                            self.term, sender_term
-                        );
-                        return outputs;
-                    }
-
-                    info!("vote request granted");
-                    self.received_votes.insert(from);
-
-                    if self.received_votes.len() <= self.peers.len() / 2 {
-                        info!(
-                            "not enough votes to become leader {} / {}",
-                            self.received_votes.len(),
-                            self.peers.len()
-                        );
-                        return outputs;
-                    }
-
-                    info!(
-                        "received enough votes to become leader {} / {}",
-                        self.received_votes.len(),
-                        self.peers.len()
-                    );
-                    self.role = Role::Leader;
-                    self.heartbeat_deadline = self.timer; // heartbeat immediatly on next tick (or should we just heartbeat here?)
-                }
-                (Role::Candidate, Err(e)) => {
-                    info!("vote request was rejected: {:?}", e);
-                }
-                (_, r) => {
-                    info!("received vote response, but was not candidate: {:?}", r);
-                }
-            },
             Body::AppendEntries {
-                prev_term,
-                prev_index,
+                previous_id,
                 leader_commit,
                 entries,
             } => {
@@ -379,14 +269,164 @@ impl RaftNode {
         outputs
     }
 
-    fn get_last_log_info(&mut self) -> (Term, Index) {
-        let last_log_entry = self.log.last();
-        let last_term = last_log_entry.map(|x| x.term).unwrap_or(0);
-        let last_index = last_log_entry.map(|x| x.index).unwrap_or(0);
-        (last_term, last_index)
-    }
-
     pub fn propose(&mut self, cmd: Command) -> Result<(Index, Term, Vec<Output>), ProposeError> {
         todo!()
     }
+
+    fn handle_vote_request(
+        &mut self,
+        outputs: &mut Vec<Output>,
+        sender_id: NodeId,
+        sender_term: Term,
+        sender_last_id: Option<LogId>,
+    ) {
+        if sender_term < self.term {
+            info!(
+                "received vote request from candidate with lower term {}",
+                sender_term
+            );
+            outputs.push(Output::Send(Message {
+                from: self.id,
+                to: sender_id,
+                term: self.term,
+                body: Body::RequestVoteResponse {
+                    result: Err(VoteReject::StaleTerm),
+                },
+            }));
+            return;
+        }
+        if let Some(voted_for) = self.voted_for
+            && voted_for != sender_id
+        {
+            info!(
+                "received vote request for candidate {}, but already voted for candidate {}",
+                sender_id, voted_for
+            );
+            outputs.push(Output::Send(Message {
+                from: self.id,
+                to: sender_id,
+                term: self.term,
+                body: Body::RequestVoteResponse {
+                    result: Err(VoteReject::AlreadyVoted),
+                },
+            }));
+            return;
+        }
+        let recvr_last_id = self.log.last_id();
+        // TODO: Does this work with Option<T>?
+        if sender_last_id < recvr_last_id {
+            info!(
+                "received vote request, but candidate log is behind. Candidate: {:?} Receiver: {:?}",
+                sender_last_id, recvr_last_id
+            );
+            outputs.push(Output::Send(Message {
+                from: self.id,
+                to: sender_id,
+                term: self.term,
+                body: Body::RequestVoteResponse {
+                    result: Err(VoteReject::LogBehind {
+                        last_index: self.commit_index,
+                    }),
+                },
+            }));
+            // TODO: Do we send catchup entries to followers here?
+            return;
+        }
+        self.term = sender_term;
+        outputs.push(Output::Send(Message {
+            from: self.id,
+            to: sender_id,
+            term: self.term,
+            body: Body::RequestVoteResponse { result: Ok(()) },
+        }));
+    }
+
+    fn handle_vote_response(
+        &mut self,
+        sender_id: NodeId,
+        sender_term: Term,
+        result: Result<(), VoteReject>,
+    ) {
+        match (self.role, result) {
+            (Role::Candidate, Ok(())) => {
+                if sender_term != self.term {
+                    info!(
+                        "received vote, but term is not consistent with my term: {} {}",
+                        self.term, sender_term
+                    );
+                    return;
+                }
+
+                info!("vote request granted");
+                self.received_votes.insert(sender_id);
+
+                if self.received_votes.len() <= self.peers.len() / 2 {
+                    info!(
+                        "not enough votes to become leader {} / {}",
+                        self.received_votes.len(),
+                        self.peers.len()
+                    );
+                    return;
+                }
+
+                info!(
+                    "received enough votes to become leader {} / {}",
+                    self.received_votes.len(),
+                    self.peers.len()
+                );
+                self.role = Role::Leader;
+                self.heartbeat_deadline = self.timer; // heartbeat immediatly on next tick (or should we just heartbeat here?)
+            }
+            (Role::Candidate, Err(e)) => {
+                info!("vote request was rejected: {:?}", e);
+            }
+            (_, r) => {
+                info!("received vote response, but was not candidate: {:?}", r);
+            }
+        }
+    }
 }
+
+struct Log {
+    entries: Vec<Entry>,
+}
+
+impl Log {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn term_at(&self, index: Index) -> Option<Term> {
+        let i = self.pos(index)?;
+        let entry = self.entries.get(i)?;
+        Some(entry.term)
+    }
+
+    pub fn last_id(&self) -> Option<LogId> {
+        let entry = self.entries.last()?;
+        Some(LogId {
+            term: entry.term,
+            index: entry.index,
+        })
+    }
+
+    fn pos(&self, index: Index) -> Option<usize> {
+        usize::try_from(index).ok()
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct LogId {
+    term: Term,
+    index: Index,
+}
+
+impl Display for LogId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}", self.term, self.index)
+    }
+}
+
+impl LogId {}
