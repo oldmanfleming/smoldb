@@ -104,7 +104,7 @@ pub enum ProposeError {
     NotLeader,
 }
 
-pub struct RaftNode {
+pub struct Node {
     id: NodeId,
     term: Term,
     role: Role,
@@ -142,7 +142,7 @@ pub struct RaftNode {
     heartbeat_interval: Tick,
 }
 
-impl RaftNode {
+impl Node {
     pub fn new(
         id: NodeId,
         peers: HashSet<NodeId>,
@@ -258,11 +258,16 @@ impl RaftNode {
                 previous_id,
                 leader_commit,
                 entries,
-            } => {
-                todo!();
-            }
+            } => self.handle_append_request(
+                &mut outputs,
+                sender_id,
+                sender_term,
+                previous_id,
+                leader_commit,
+                entries,
+            ),
             Body::AppendEntriesResponse { result } => {
-                todo!();
+                self.handle_append_response(sender_id, sender_term, result)
             }
         }
 
@@ -313,7 +318,6 @@ impl RaftNode {
             return;
         }
         let recvr_last_id = self.log.last_id();
-        // TODO: Does this work with Option<T>?
         if sender_last_id < recvr_last_id {
             info!(
                 "received vote request, but candidate log is behind. Candidate: {:?} Receiver: {:?}",
@@ -385,9 +389,30 @@ impl RaftNode {
             }
         }
     }
+
+    fn handle_append_request(
+        &mut self,
+        outputs: &mut Vec<Output>,
+        sender_id: NodeId,
+        sender_term: Term,
+        previous_id: Option<LogId>,
+        leader_commit: Index,
+        entries: Vec<Entry>,
+    ) {
+        todo!()
+    }
+
+    fn handle_append_response(
+        &mut self,
+        sender_id: NodeId,
+        sender_term: Term,
+        result: Result<Index, AppendReject>,
+    ) {
+        todo!()
+    }
 }
 
-struct Log {
+pub struct Log {
     entries: Vec<Entry>,
 }
 
@@ -418,7 +443,7 @@ impl Log {
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-struct LogId {
+pub struct LogId {
     term: Term,
     index: Index,
 }

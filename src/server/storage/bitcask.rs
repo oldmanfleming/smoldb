@@ -67,7 +67,7 @@ impl Bitcask {
                     log_files.push(stem);
                 }
                 Some(HINT_FILE_EXT) => {
-                    if hint_file.map_or(true, |hint_file| stem > hint_file) {
+                    if hint_file.is_none_or(|hint_file| stem > hint_file) {
                         hint_file = Some(stem);
                     }
                 }
@@ -80,7 +80,7 @@ impl Bitcask {
             // This is what we want but it's a bit subtle...
             // The merge file shares the same file extension as the log files.
             // But it will be exluded here because it shares the same id as it's hint file and we are evaluating on > hint_file.
-            .filter(|file_id| hint_file.map_or(true, |hint_file| file_id > &hint_file))
+            .filter(|file_id| hint_file.is_none_or(|hint_file| file_id > &hint_file))
             .collect();
         log_files.sort_unstable();
 
@@ -97,7 +97,7 @@ impl Bitcask {
                     .open(hint_path(&path, &hint_file))?,
             );
 
-            while let Some((key, entry)) = read_next_hint(&mut hint_reader, hint_file.clone())? {
+            while let Some((key, entry)) = read_next_hint(&mut hint_reader, hint_file)? {
                 key_dir.insert(key, entry);
             }
 
@@ -115,7 +115,7 @@ impl Bitcask {
             let mut reader = BufReader::new(
                 fs::OpenOptions::new()
                     .read(true)
-                    .open(log_path(&path, &file_id))?,
+                    .open(log_path(&path, file_id))?,
             );
 
             while let Some((key, entry)) = read_next_entry(&mut reader, *file_id)? {
@@ -209,9 +209,9 @@ impl Storage for Bitcask {
 
             let value = self.reader.read_value(entry)?;
 
-            let merge_entry = write_value(&mut merge_writer, compaction_file_id, &key, &value)?;
+            let merge_entry = write_value(&mut merge_writer, compaction_file_id, key, &value)?;
 
-            write_hint(&mut hint_writer, &key, &merge_entry)?;
+            write_hint(&mut hint_writer, key, &merge_entry)?;
 
             self.key_dir.insert(key.clone(), merge_entry);
         }
@@ -418,7 +418,7 @@ fn write_value<W: Write + Seek>(
     writer.write_all(&entry)?;
     writer.flush()?;
 
-    let value_pos = writer.seek(std::io::SeekFrom::Current(0))? - value_len as u64;
+    let value_pos = writer.stream_position()? - value_len as u64;
 
     Ok(Entry {
         file_id,
@@ -445,7 +445,7 @@ fn read_next_entry<R: Read + Seek>(
 ) -> StorageResult<Option<(String, Entry)>> {
     // Check if we are at the end of the reader
     // Move back to the current position after checking
-    let current_pos = reader.seek(std::io::SeekFrom::Current(0))?;
+    let current_pos = reader.stream_position()?;
     if current_pos == reader.seek(std::io::SeekFrom::End(0))? {
         return Ok(None);
     }
@@ -459,7 +459,7 @@ fn read_next_entry<R: Read + Seek>(
     let mut key_bytes = vec![0; key_len as usize];
     reader.read_exact(&mut key_bytes)?;
 
-    let value_pos = reader.seek(std::io::SeekFrom::Current(0))?;
+    let value_pos = reader.stream_position()?;
 
     let mut value_bytes = vec![0; value_len as usize];
     reader.read_exact(&mut value_bytes)?;
@@ -535,7 +535,7 @@ fn read_next_hint<R: Read + Seek>(
 ) -> StorageResult<Option<(String, Entry)>> {
     // Check if we are at the end of the reader
     // Move back to the current position after checking
-    let current_pos = reader.seek(std::io::SeekFrom::Current(0))?;
+    let current_pos = reader.stream_position()?;
     if current_pos == reader.seek(std::io::SeekFrom::End(0))? {
         return Ok(None);
     }

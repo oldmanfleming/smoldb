@@ -238,7 +238,7 @@ mod tests {
         for i in 0..5 {
             let client = Client::connect(addr, 2);
             client.set(format!("k{i}"), "v".into()).unwrap();
-            wait_until(|| conns.lock().unwrap().len() >= 1);
+            wait_until(|| !conns.lock().unwrap().is_empty());
             drop(client); // closes its pooled connection(s)
         }
 
