@@ -1,3 +1,8 @@
+mod raft;
+mod storage;
+
+pub use storage::{Bitcask, Sled, Storage, StorageError};
+
 use std::collections::HashMap;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
@@ -11,8 +16,6 @@ use tracing::{debug, error, info, info_span};
 use crate::net::{
     Command, GetResult, ListResult, NetError, NetRead, NetWrite, RemoveResult, SetResult,
 };
-
-use super::storage::{Storage, StorageError};
 
 #[derive(Error, Debug)]
 pub enum ServerError {

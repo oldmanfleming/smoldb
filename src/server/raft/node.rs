@@ -1,108 +1,20 @@
+#![allow(dead_code, unused)]
+
 use std::{
     collections::{HashMap, HashSet},
-    fmt::{Debug, Display},
     ops::Range,
 };
 
 use rand::{RngExt, SeedableRng, rngs::ChaCha8Rng};
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use tracing::{info, instrument};
 
-use crate::net::Command;
-
-pub type NodeId = u64;
-pub type Term = u64;
-pub type Index = u64;
-pub type Tick = u64;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Follower,
-    Leader,
-    Candidate,
-}
-
-impl Display for Role {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let text = match self {
-            Self::Follower => "Follower",
-            Self::Candidate => "Candidate",
-            Self::Leader => "Leader",
-        };
-        write!(f, "{text}")
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Entry {
-    pub term: Term,
-    pub index: Index,
-    pub command: Command,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Message {
-    pub from: NodeId,
-    pub to: NodeId,
-    pub term: Term,
-    pub body: Body,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum Body {
-    RequestVote {
-        last_id: Option<LogId>,
+use crate::{
+    net::Command,
+    server::raft::{
+        AppendReject, Body, Entry, Index, LogId, Message, NodeId, Output, ProposeError, Role, Term,
+        Tick, VoteReject, log::Log,
     },
-    RequestVoteResponse {
-        result: Result<(), VoteReject>,
-    },
-    AppendEntries {
-        previous_id: Option<LogId>,
-        leader_commit: Index,
-        entries: Vec<Entry>,
-    },
-    AppendEntriesResponse {
-        result: Result<Index, AppendReject>,
-    },
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum VoteReject {
-    StaleTerm,
-    LogBehind {
-        // the last index of the last term
-        last_index: Index,
-    },
-    AlreadyVoted,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum AppendReject {
-    StaleTerm,
-    LogBehind {
-        // the last index of the last term
-        last_index: Index,
-    },
-    ConflictingEntry {
-        // the term of the conflicting entry
-        // and the _first_ index of that term
-        term: Term,
-        first_index: Index,
-    },
-}
-
-pub enum Output {
-    Send(Message),
-    Persist,
-    Apply(Entry),
-}
-
-#[derive(Error, Debug, Serialize, Deserialize)]
-pub enum ProposeError {
-    #[error("The node is not the leader")]
-    NotLeader,
-}
+};
 
 pub struct Node {
     id: NodeId,
@@ -392,7 +304,7 @@ impl Node {
 
     fn handle_append_request(
         &mut self,
-        outputs: &mut Vec<Output>,
+        outputs: &mut [Output],
         sender_id: NodeId,
         sender_term: Term,
         previous_id: Option<LogId>,
@@ -411,47 +323,3 @@ impl Node {
         todo!()
     }
 }
-
-pub struct Log {
-    entries: Vec<Entry>,
-}
-
-impl Log {
-    pub fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
-
-    pub fn term_at(&self, index: Index) -> Option<Term> {
-        let i = self.pos(index)?;
-        let entry = self.entries.get(i)?;
-        Some(entry.term)
-    }
-
-    pub fn last_id(&self) -> Option<LogId> {
-        let entry = self.entries.last()?;
-        Some(LogId {
-            term: entry.term,
-            index: entry.index,
-        })
-    }
-
-    fn pos(&self, index: Index) -> Option<usize> {
-        usize::try_from(index).ok()
-    }
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct LogId {
-    term: Term,
-    index: Index,
-}
-
-impl Display for LogId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}-{}", self.term, self.index)
-    }
-}
-
-impl LogId {}

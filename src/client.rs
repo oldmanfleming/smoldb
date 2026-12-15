@@ -1,11 +1,12 @@
-use crate::net::{
-    Command, GetResult, ListResult, NetError, NetRead, NetWrite, RemoveResult, SetResult,
+mod pool;
+
+use crate::{
+    client::pool::Pool,
+    net::{Command, GetResult, ListResult, NetError, NetRead, NetWrite, RemoveResult, SetResult},
 };
 use serde::de::DeserializeOwned;
 use std::{net::SocketAddr, sync::Arc};
 use thiserror::Error;
-
-use super::pool::Pool;
 
 #[derive(Error, Debug)]
 pub enum ClientError {
