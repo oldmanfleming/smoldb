@@ -1,4 +1,4 @@
-#![allow(dead_code, unused)]
+#![allow(dead_code)]
 
 use crate::server::raft::{Entry, Index, LogId, Term};
 
