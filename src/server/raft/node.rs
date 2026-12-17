@@ -202,15 +202,13 @@ impl Node {
                 "received vote request from candidate with lower term {}",
                 sender_term
             );
-            outputs.push(Output::Send(Message {
-                from: self.id,
-                to: sender_id,
-                term: self.term,
-                body: Body::RequestVoteResponse {
+            return self.send_msg(
+                outputs,
+                sender_id,
+                Body::RequestVoteResponse {
                     result: Err(VoteReject::StaleTerm),
                 },
-            }));
-            return;
+            );
         }
         if let Some(voted_for) = self.voted_for
             && voted_for != sender_id
@@ -219,15 +217,13 @@ impl Node {
                 "received vote request for candidate {}, but already voted for candidate {}",
                 sender_id, voted_for
             );
-            outputs.push(Output::Send(Message {
-                from: self.id,
-                to: sender_id,
-                term: self.term,
-                body: Body::RequestVoteResponse {
+            return self.send_msg(
+                outputs,
+                sender_id,
+                Body::RequestVoteResponse {
                     result: Err(VoteReject::AlreadyVoted),
                 },
-            }));
-            return;
+            );
         }
         let recvr_last_id = self.log.last_id();
         if sender_last_id < recvr_last_id {
@@ -235,26 +231,23 @@ impl Node {
                 "received vote request, but candidate log is behind. Candidate: {:?} Receiver: {:?}",
                 sender_last_id, recvr_last_id
             );
-            outputs.push(Output::Send(Message {
-                from: self.id,
-                to: sender_id,
-                term: self.term,
-                body: Body::RequestVoteResponse {
+            // TODO: Do we send catchup entries to followers here?
+            return self.send_msg(
+                outputs,
+                sender_id,
+                Body::RequestVoteResponse {
                     result: Err(VoteReject::LogBehind {
                         last_index: self.commit_index,
                     }),
                 },
-            }));
-            // TODO: Do we send catchup entries to followers here?
-            return;
+            );
         }
         self.term = sender_term;
-        outputs.push(Output::Send(Message {
-            from: self.id,
-            to: sender_id,
-            term: self.term,
-            body: Body::RequestVoteResponse { result: Ok(()) },
-        }));
+        self.send_msg(
+            outputs,
+            sender_id,
+            Body::RequestVoteResponse { result: Ok(()) },
+        );
     }
 
     fn handle_vote_response(
@@ -312,15 +305,13 @@ impl Node {
         entries: Vec<Entry>,
     ) {
         if sender_term < self.term {
-            outputs.push(Output::Send(Message {
-                from: self.id,
-                to: sender_id,
-                term: self.term,
-                body: Body::AppendEntriesResponse {
+            return self.send_msg(
+                outputs,
+                sender_id,
+                Body::AppendEntriesResponse {
                     result: Err(AppendReject::StaleTerm),
                 },
-            }));
-            return;
+            );
         }
 
         // Our log is behind. We cannot append new entries as that would create
@@ -329,17 +320,15 @@ impl Node {
         if let Some(prev_id) = previous_id
             && self.log.term_at(prev_id.index).is_none()
         {
-            outputs.push(Output::Send(Message {
-                from: self.id,
-                to: sender_id,
-                term: self.term,
-                body: Body::AppendEntriesResponse {
+            return self.send_msg(
+                outputs,
+                sender_id,
+                Body::AppendEntriesResponse {
                     result: Err(AppendReject::LogBehind {
                         last_id: self.log.last_id(),
                     }),
                 },
-            }));
-            return;
+            );
         }
 
         // Our log conflicts with the leader. We send them back our first index
@@ -349,17 +338,14 @@ impl Node {
             && let Some(term_at) = self.log.term_at(prev_id.index)
             && prev_id.term != term_at
         {
-            outputs.push(Output::Send(Message {
-                from: self.id,
-                to: sender_id,
-                term: self.term,
-                body: Body::AppendEntriesResponse {
-                    result: Err(AppendReject::ConflictingEntry {
-                        first_id: self.log.delete_from_term(term_at, prev_id.index),
-                    }),
+            let first_id = self.log.delete_from_term(term_at, prev_id.index);
+            return self.send_msg(
+                outputs,
+                sender_id,
+                Body::AppendEntriesResponse {
+                    result: Err(AppendReject::ConflictingEntry { first_id }),
                 },
-            }));
-            return;
+            );
         }
 
         todo!();
@@ -372,5 +358,14 @@ impl Node {
         result: Result<Index, AppendReject>,
     ) {
         todo!()
+    }
+
+    fn send_msg(&self, outputs: &mut Vec<Output>, to: NodeId, body: Body) {
+        outputs.push(Output::Send(Message {
+            from: self.id,
+            to,
+            term: self.term,
+            body,
+        }));
     }
 }
