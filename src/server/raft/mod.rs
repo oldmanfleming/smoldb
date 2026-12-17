@@ -81,11 +81,11 @@ pub enum AppendReject {
     StaleTerm,
     LogBehind {
         /// The last id of the node's log
-        last_index: Index,
+        last_id: LogId,
     },
     ConflictingEntry {
         /// the first id of the node's log at the conflicting term
-        first_index: Index,
+        first_id: LogId,
     },
 }
 

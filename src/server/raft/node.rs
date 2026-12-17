@@ -330,7 +330,7 @@ impl Node {
                 sender_id,
                 Body::AppendEntriesResponse {
                     result: Err(AppendReject::LogBehind {
-                        last_index: self.log.last_index(),
+                        last_id: self.log.last_id(),
                     }),
                 },
             );
@@ -342,25 +342,34 @@ impl Node {
         if let Some(term_at) = self.log.term_at(previous_id.index)
             && previous_id.term != term_at
         {
-            let first_index = self.log.first_index_of_term(term_at);
-            self.log.truncate_from(first_index);
             return self.send_msg(
                 outputs,
                 sender_id,
                 Body::AppendEntriesResponse {
-                    result: Err(AppendReject::ConflictingEntry { first_index }),
+                    result: Err(AppendReject::ConflictingEntry {
+                        first_id: LogId {
+                            term: term_at,
+                            index: self.log.first_index_of_term(term_at),
+                        },
+                    }),
                 },
             );
         }
 
-        // TODO: Is this wrong?. Do we need to insert at the index position of prev index
-        // If we had the same long entry at prev index we could still have junk beyond
-        // that log entry.
+        let len = previous_id.index + (entries.len() as u64);
+
+        // TODO: merge entries into log
         self.log.extend(entries);
 
         if leader_commit > self.commit_index {
-            self.commit_index = leader_commit.min(self.log.last_index());
+            self.commit_index = self.log.last_index().min(len);
         }
+
+        self.send_msg(
+            outputs,
+            sender_id,
+            Body::AppendEntriesResponse { result: Ok(len) },
+        );
     }
 
     fn handle_append_response(

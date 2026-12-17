@@ -88,7 +88,7 @@ impl Log {
     /// For leaders to append a new entry for a given command in a given term,
     /// assigning the next index.
     pub fn append(&mut self, term: Term, command: Command) -> LogId {
-        let index = (self.entries.len() + 1) as u64;
+        let index = self.last_index() + 1;
         let entry = Entry {
             index,
             term,
@@ -98,10 +98,10 @@ impl Log {
         LogId { index, term }
     }
 
-    /// For followers to append entries received from the leader.
-    /// Deciding whether appending is valid is node's job.
+    /// For followers to add entries received from the leader.
     pub fn extend(&mut self, mut entries: Vec<Entry>) {
-        self.entries.append(&mut entries);
+        // TODO: Merge...
+        todo!()
     }
 
     /// Convers raft index to entries vector position.
