@@ -256,43 +256,46 @@ impl Node {
         sender_term: Term,
         result: Result<(), VoteReject>,
     ) {
-        match (self.role, result) {
-            (Role::Candidate, Ok(())) => {
-                if sender_term != self.term {
-                    info!(
-                        "received vote, but term is not consistent with my term: {} {}",
-                        self.term, sender_term
-                    );
-                    return;
-                }
-
-                info!("vote request granted");
-                self.received_votes.insert(sender_id);
-
-                if self.received_votes.len() <= self.peers.len() / 2 {
-                    info!(
-                        "not enough votes to become leader {} / {}",
-                        self.received_votes.len(),
-                        self.peers.len()
-                    );
-                    return;
-                }
-
-                info!(
-                    "received enough votes to become leader {} / {}",
-                    self.received_votes.len(),
-                    self.peers.len()
-                );
-                self.role = Role::Leader;
-                self.heartbeat_deadline = self.timer; // heartbeat immediatly on next tick (or should we just heartbeat here?)
-            }
-            (Role::Candidate, Err(e)) => {
-                info!("vote request was rejected: {:?}", e);
-            }
-            (_, r) => {
-                info!("received vote response, but was not candidate: {:?}", r);
-            }
+        if self.role != Role::Candidate {
+            info!(
+                "received vote response, but was not candidate: {:?}",
+                self.role
+            );
+            return;
         }
+
+        if let Err(e) = result {
+            info!("vote request was rejected: {:?}", e);
+            return;
+        }
+
+        if sender_term != self.term {
+            info!(
+                "received vote, but term is not consistent with my term: {} {}",
+                self.term, sender_term
+            );
+            return;
+        }
+
+        info!("vote request granted");
+        self.received_votes.insert(sender_id);
+
+        if self.received_votes.len() <= self.peers.len() / 2 {
+            info!(
+                "not enough votes to become leader {} / {}",
+                self.received_votes.len(),
+                self.peers.len()
+            );
+            return;
+        }
+
+        info!(
+            "received enough votes to become leader {} / {}",
+            self.received_votes.len(),
+            self.peers.len()
+        );
+        self.role = Role::Leader;
+        self.heartbeat_deadline = self.timer; // heartbeat immediatly on next tick (or should we just heartbeat here?)
     }
 
     fn handle_append_request(
