@@ -210,11 +210,12 @@ impl Node {
                 },
             );
         }
+
         if let Some(voted_for) = self.voted_for
             && voted_for != sender_id
         {
             info!(
-                "received vote request for candidate {}, but already voted for candidate {}",
+                "received vote request for candidate {}, but already voted for different candidate {}",
                 sender_id, voted_for
             );
             return self.send_msg(
@@ -225,6 +226,7 @@ impl Node {
                 },
             );
         }
+
         let recvr_last_id = self.log.last_id();
         if sender_last_id < recvr_last_id {
             info!(
@@ -242,6 +244,8 @@ impl Node {
                 },
             );
         }
+
+        info!("granting vote to {}", sender_id);
         self.term = sender_term;
         self.send_msg(
             outputs,
@@ -277,7 +281,7 @@ impl Node {
             return;
         }
 
-        info!("vote request granted");
+        info!("received vote from {} ", sender_id);
         self.received_votes.insert(sender_id);
 
         if self.received_votes.len() <= self.peers.len() / 2 {
