@@ -304,14 +304,65 @@ impl Node {
 
     fn handle_append_request(
         &mut self,
-        outputs: &mut [Output],
+        outputs: &mut Vec<Output>,
         sender_id: NodeId,
         sender_term: Term,
         previous_id: Option<LogId>,
         leader_commit: Index,
         entries: Vec<Entry>,
     ) {
-        todo!()
+        if sender_term < self.term {
+            outputs.push(Output::Send(Message {
+                from: self.id,
+                to: sender_id,
+                term: self.term,
+                body: Body::AppendEntriesResponse {
+                    result: Err(AppendReject::StaleTerm),
+                },
+            }));
+            return;
+        }
+
+        // Our log is behind. We cannot append new entries as that would create
+        // a gap in the log. We send the top of our log as a hint, so that the
+        // leader can re-send missing log entries from that point onwards.
+        if let Some(prev_id) = previous_id
+            && self.log.term_at(prev_id.index).is_none()
+        {
+            outputs.push(Output::Send(Message {
+                from: self.id,
+                to: sender_id,
+                term: self.term,
+                body: Body::AppendEntriesResponse {
+                    result: Err(AppendReject::LogBehind {
+                        last_id: self.log.last_id(),
+                    }),
+                },
+            }));
+            return;
+        }
+
+        // Our log conflicts with the leader. We send them back our first index
+        // of the conflicting term as a hint, so that the leader can re-send the
+        // log from that point to us.
+        if let Some(prev_id) = previous_id
+            && let Some(term_at) = self.log.term_at(prev_id.index)
+            && prev_id.term != term_at
+        {
+            outputs.push(Output::Send(Message {
+                from: self.id,
+                to: sender_id,
+                term: self.term,
+                body: Body::AppendEntriesResponse {
+                    result: Err(AppendReject::ConflictingEntry {
+                        first_id: self.log.delete_from_term(term_at, prev_id.index),
+                    }),
+                },
+            }));
+            return;
+        }
+
+        todo!();
     }
 
     fn handle_append_response(

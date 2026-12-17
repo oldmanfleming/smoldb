@@ -80,14 +80,12 @@ pub enum VoteReject {
 pub enum AppendReject {
     StaleTerm,
     LogBehind {
-        // the last index of the last term
-        last_index: Index,
+        /// The last id of the node's log
+        last_id: Option<LogId>,
     },
     ConflictingEntry {
-        // the term of the conflicting entry
-        // and the _first_ index of that term
-        term: Term,
-        first_index: Index,
+        /// the first id of the node's log at the conflicting term
+        first_id: Option<LogId>,
     },
 }
 
