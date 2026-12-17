@@ -51,13 +51,13 @@ pub struct Message {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Body {
     RequestVote {
-        last_id: Option<LogId>,
+        last_id: LogId,
     },
     RequestVoteResponse {
         result: Result<(), VoteReject>,
     },
     AppendEntries {
-        previous_id: Option<LogId>,
+        previous_id: LogId,
         leader_commit: Index,
         entries: Vec<Entry>,
     },
@@ -81,11 +81,11 @@ pub enum AppendReject {
     StaleTerm,
     LogBehind {
         /// The last id of the node's log
-        last_id: Option<LogId>,
+        last_index: Index,
     },
     ConflictingEntry {
         /// the first id of the node's log at the conflicting term
-        first_id: Option<LogId>,
+        first_index: Index,
     },
 }
 
@@ -103,6 +103,8 @@ pub enum ProposeError {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LogId {
+    // Field order is critical here. Term _must_ be compared,
+    // before index is compared.
     term: Term,
     index: Index,
 }

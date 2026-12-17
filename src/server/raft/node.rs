@@ -186,7 +186,7 @@ impl Node {
         outputs
     }
 
-    pub fn propose(&mut self, cmd: Command) -> Result<(Index, Term, Vec<Output>), ProposeError> {
+    pub fn propose(&mut self, _cmd: Command) -> Result<(Index, Term, Vec<Output>), ProposeError> {
         todo!()
     }
 
@@ -195,7 +195,7 @@ impl Node {
         outputs: &mut Vec<Output>,
         sender_id: NodeId,
         sender_term: Term,
-        sender_last_id: Option<LogId>,
+        sender_last_id: LogId,
     ) {
         if sender_term < self.term {
             info!(
@@ -307,7 +307,7 @@ impl Node {
         outputs: &mut Vec<Output>,
         sender_id: NodeId,
         sender_term: Term,
-        previous_id: Option<LogId>,
+        previous_id: LogId,
         leader_commit: Index,
         entries: Vec<Entry>,
     ) {
@@ -324,15 +324,13 @@ impl Node {
         // Our log is behind. We cannot append new entries as that would create
         // a gap in the log. We send the top of our log as a hint, so that the
         // leader can re-send missing log entries from that point onwards.
-        if let Some(prev_id) = previous_id
-            && self.log.term_at(prev_id.index).is_none()
-        {
+        if self.log.term_at(previous_id.index).is_none() {
             return self.send_msg(
                 outputs,
                 sender_id,
                 Body::AppendEntriesResponse {
                     result: Err(AppendReject::LogBehind {
-                        last_id: self.log.last_id(),
+                        last_index: self.log.last_index(),
                     }),
                 },
             );
@@ -341,21 +339,28 @@ impl Node {
         // Our log conflicts with the leader. We send them back our first index
         // of the conflicting term as a hint, so that the leader can re-send the
         // log from that point to us.
-        if let Some(prev_id) = previous_id
-            && let Some(term_at) = self.log.term_at(prev_id.index)
-            && prev_id.term != term_at
+        if let Some(term_at) = self.log.term_at(previous_id.index)
+            && previous_id.term != term_at
         {
-            let first_id = self.log.delete_from_term(term_at, prev_id.index);
+            let first_index = self.log.first_index_of_term(term_at);
+            self.log.truncate_from(first_index);
             return self.send_msg(
                 outputs,
                 sender_id,
                 Body::AppendEntriesResponse {
-                    result: Err(AppendReject::ConflictingEntry { first_id }),
+                    result: Err(AppendReject::ConflictingEntry { first_index }),
                 },
             );
         }
 
-        todo!();
+        // TODO: Is this wrong?. Do we need to insert at the index position of prev index
+        // If we had the same long entry at prev index we could still have junk beyond
+        // that log entry.
+        self.log.extend(entries);
+
+        if leader_commit > self.commit_index {
+            self.commit_index = leader_commit.min(self.log.last_index());
+        }
     }
 
     fn handle_append_response(
