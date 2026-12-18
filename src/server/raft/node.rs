@@ -28,10 +28,10 @@ pub struct Node {
     last_applied_index: Index,
     /// Index of highest log entry to send to that node.
     /// Only maintained by leaders.
-    next_index: Option<HashMap<NodeId, Index>>,
+    next_index: HashMap<NodeId, Index>,
     /// Index of highest log entry known to be replicated on node.
     /// Only maintained by leaders.
-    match_index: Option<HashMap<NodeId, Index>>,
+    match_index: HashMap<NodeId, Index>,
     /// candidated id that received vote in current term
     voted_for: Option<NodeId>,
     /// Votes received from requested nodes during leader election
@@ -72,8 +72,8 @@ impl Node {
             log: Log::new(),
             commit_index: 0,
             last_applied_index: 0,
-            next_index: None,
-            match_index: None,
+            next_index: HashMap::new(),
+            match_index: HashMap::new(),
             voted_for: None,
             received_votes: HashSet::new(),
             timer: 0,
@@ -95,23 +95,20 @@ impl Node {
                     info!("sending heartbeat at log {:?}", previous_id);
                     self.heartbeat_deadline = self.timer + self.heartbeat_interval;
                     for peer in self.peers.iter() {
-                        results.push(Output::Send(Message {
-                            from: self.id,
-                            to: *peer,
-                            term: self.term,
-                            body: Body::AppendEntries {
+                        self.send_msg(
+                            &mut results,
+                            *peer,
+                            Body::AppendEntries {
                                 previous_id,
                                 leader_commit: self.commit_index,
                                 entries: vec![],
                             },
-                        }))
+                        );
                     }
                 }
-                // TODO: Catchup
-                // - Do we check next indexes of followers against last applied indexes here and send missing entries?
-                // TODO: Committing
-                // - Do we check if anything can be commited here?
-                // - Do followers always consider appends as commited?
+
+                // TODO: If last log index ≥ nextIndex for a follower: send
+                // AppendEntries RPC with log entries starting at nextIndex
             }
             Role::Follower | Role::Candidate => {
                 if self.timer >= self.election_deadline {
@@ -125,19 +122,15 @@ impl Node {
                     self.role = Role::Candidate;
                     self.received_votes = HashSet::from([self.id]);
                     self.voted_for = None;
-                    self.election_deadline =
-                        self.timer + self.rng.random_range(self.timeout_range.clone());
+                    self.reset_election_deadline();
                     for peer in self.peers.iter() {
-                        results.push(Output::Send(Message {
-                            from: self.id,
-                            to: *peer,
-                            term: self.term,
-                            body: Body::RequestVote { last_id },
-                        }))
+                        self.send_msg(&mut results, *peer, Body::RequestVote { last_id });
                     }
                 }
             }
         }
+        // TODO: If commitIndex > lastApplied: increment lastApplied, apply
+        // log[lastApplied] to state machine (§5.3)
         self.timer += 1;
         results
     }
@@ -194,9 +187,12 @@ impl Node {
     }
 
     pub fn propose(&mut self, _cmd: Command) -> Result<(Index, Term, Vec<Output>), ProposeError> {
-        todo!()
+        // TODO: If leader, append entry to local log,
+        // respond after entry applied to state machine (§5.3)
+        todo!();
     }
 
+    #[instrument(skip_all, fields(sender_id, sender_term, sender_last_id))]
     fn handle_vote_request(
         &mut self,
         outputs: &mut Vec<Output>,
@@ -240,7 +236,6 @@ impl Node {
                 "received vote request, but candidate log is behind. Candidate: {:?} Receiver: {:?}",
                 sender_last_id, recvr_last_id
             );
-            // TODO: Do we send catchup entries to followers here?
             return self.send_msg(
                 outputs,
                 sender_id,
@@ -254,7 +249,7 @@ impl Node {
 
         info!("granting vote to {}", sender_id);
 
-        self.election_deadline = self.rng.random_range(self.timeout_range.clone());
+        self.reset_election_deadline();
 
         self.send_msg(
             outputs,
@@ -263,6 +258,7 @@ impl Node {
         );
     }
 
+    #[instrument(skip_all, fields(sender_id, sender_term, result))]
     fn handle_vote_response(
         &mut self,
         sender_id: NodeId,
@@ -277,6 +273,7 @@ impl Node {
             return;
         }
 
+        // TODO: Do we need to handle the log behind result specially?
         if let Err(e) = result {
             info!("vote request was rejected: {:?}", e);
             return;
@@ -309,9 +306,16 @@ impl Node {
         );
 
         self.role = Role::Leader;
+        self.next_index = HashMap::new();
+        let last_index = self.log.last_index();
+        for peer in self.peers.iter() {
+            self.next_index.insert(*peer, last_index);
+        }
+        self.match_index = HashMap::new();
         self.heartbeat_deadline = self.timer; // heartbeat immediatly on next tick (or should we just heartbeat here?)
     }
 
+    #[instrument(skip_all, fields(sender_id, sender_term, previous_id, leader_commit))]
     fn handle_append_request(
         &mut self,
         outputs: &mut Vec<Output>,
@@ -399,7 +403,7 @@ impl Node {
             self.commit_index = leader_commit.min(len);
         }
 
-        self.election_deadline = self.rng.random_range(self.timeout_range.clone());
+        self.reset_election_deadline();
 
         self.send_msg(
             outputs,
@@ -408,25 +412,98 @@ impl Node {
         );
     }
 
+    #[instrument(skip_all, fields(sender_id, sender_term, result))]
     fn handle_append_response(
         &mut self,
         sender_id: NodeId,
-        sender_term: Term,
+        _sender_term: Term, // TODO: Do we need to use this?
         result: Result<Index, AppendReject>,
     ) {
         if self.role != Role::Leader {
-            info!(
-                "Append response received, but no longer leader: {} {} {:?}",
-                sender_id, sender_term, result
-            );
+            info!("Append response received, but no longer leader");
             return;
         }
 
-        // TODO:
-        // - next_index / match_index
-        // ???
+        // If successful: update nextIndex and matchIndex for
+        // follower (§5.3)
+        // If AppendEntries fails because of log inconsistency:
+        // decrement nextIndex and retry (§5.3)
+        match result {
+            Ok(index) => {
+                match self.next_index.get(&sender_id) {
+                    Some(i) if *i < index => {
+                        self.next_index.insert(sender_id, index);
+                    }
+                    Some(i) => info!(
+                        "Received append entries response, but index is lower than current next {} {}",
+                        index, i
+                    ),
+                    None => {
+                        self.next_index.insert(sender_id, index);
+                    }
+                };
+                match self.match_index.get(&sender_id) {
+                    Some(i) if *i < index => {
+                        self.match_index.insert(sender_id, index);
+                    }
+                    Some(i) => info!(
+                        "Received append entries response, but index is lower than current next: {} {}",
+                        index, i
+                    ),
+                    None => {
+                        self.match_index.insert(sender_id, index);
+                    }
+                };
+            }
+            Err(AppendReject::ConflictingEntry { first_id }) => {
+                info!("Append was rejected from conflicting entry: {}", first_id);
+                match self.next_index.get(&sender_id) {
+                    Some(i) if *i > first_id.index => {
+                        self.next_index.insert(sender_id, first_id.index);
+                    }
+                    Some(i) => info!(
+                        "Index of conflicting entry is higher than current next {} {}",
+                        first_id.index, i
+                    ),
+                    None => {
+                        self.next_index.insert(sender_id, first_id.index);
+                    }
+                };
+            }
+            Err(AppendReject::LogBehind { last_id }) => {
+                info!("Append was rejected because log is behind: {}", last_id);
+                match self.next_index.get(&sender_id) {
+                    Some(i) if *i > last_id.index => {
+                        self.next_index.insert(sender_id, last_id.index);
+                    }
+                    Some(i) => info!(
+                        "Index of conflicting entry is higher than current next {} {}",
+                        last_id.index, i
+                    ),
+                    None => {
+                        self.next_index.insert(sender_id, last_id.index);
+                    }
+                };
+            }
+            Err(AppendReject::StaleTerm) => {
+                info!("Append was rejected from stale term");
+            }
+        }
 
-        todo!();
+        // If there exists an index N such that N > commitIndex, a majority
+        // of matchIndex[i] ≥ N, and log[N].term == currentTerm:
+        // set commitIndex = N (§5.3, §5.4).
+        let n = self.commit_index + 1;
+        let mut values: Vec<&Index> = self.match_index.values().collect();
+        values.sort_unstable_by(|a, b| b.cmp(a));
+        let majority = *values[values.len() / 2];
+        if majority >= n && self.log.term_at(n) == Some(self.term) {
+            self.commit_index = n;
+        }
+    }
+
+    fn reset_election_deadline(&mut self) {
+        self.election_deadline = self.rng.random_range(self.timeout_range.clone());
     }
 
     fn send_msg(&self, outputs: &mut Vec<Output>, to: NodeId, body: Body) {
