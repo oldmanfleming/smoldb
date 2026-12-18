@@ -99,9 +99,8 @@ impl Log {
     }
 
     /// For followers to add entries received from the leader.
-    pub fn extend(&mut self, mut entries: Vec<Entry>) {
-        // TODO: Merge...
-        todo!()
+    pub fn extend(&mut self, entries: &mut Vec<Entry>) {
+        self.entries.append(entries);
     }
 
     /// Convers raft index to entries vector position.

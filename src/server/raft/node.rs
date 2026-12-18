@@ -158,6 +158,13 @@ impl Node {
             self.id
         );
 
+        // All Servers - rule 2
+        if self.term < sender_term {
+            self.term = sender_term;
+            self.role = Role::Follower;
+            self.voted_for = None;
+        }
+
         let mut outputs = vec![];
         match body {
             Body::RequestVote {
@@ -246,7 +253,9 @@ impl Node {
         }
 
         info!("granting vote to {}", sender_id);
-        self.term = sender_term;
+
+        self.election_deadline = self.rng.random_range(self.timeout_range.clone());
+
         self.send_msg(
             outputs,
             sender_id,
@@ -298,6 +307,7 @@ impl Node {
             self.received_votes.len(),
             self.peers.len()
         );
+
         self.role = Role::Leader;
         self.heartbeat_deadline = self.timer; // heartbeat immediatly on next tick (or should we just heartbeat here?)
     }
@@ -311,6 +321,7 @@ impl Node {
         leader_commit: Index,
         entries: Vec<Entry>,
     ) {
+        // Rule 1: check if our term is ahead of leader
         if sender_term < self.term {
             return self.send_msg(
                 outputs,
@@ -321,9 +332,10 @@ impl Node {
             );
         }
 
-        // Our log is behind. We cannot append new entries as that would create
-        // a gap in the log. We send the top of our log as a hint, so that the
-        // leader can re-send missing log entries from that point onwards.
+        // Rule 2a: Check if our log is behind.
+        // We cannot append new entries as that would create a gap in the log.
+        // We send the top of our log as a hint, so that the leader can re-send
+        // missing log entries from that point onwards.
         if self.log.term_at(previous_id.index).is_none() {
             return self.send_msg(
                 outputs,
@@ -336,9 +348,9 @@ impl Node {
             );
         }
 
-        // Our log conflicts with the leader. We send them back our first index
-        // of the conflicting term as a hint, so that the leader can re-send the
-        // log from that point to us.
+        // Rule 2b: Check if our log conflicts with the leader.
+        // We send them back our first index of the conflicting term as a hint,
+        // so that the leader can re-send the log from that point to us.
         if let Some(term_at) = self.log.term_at(previous_id.index)
             && previous_id.term != term_at
         {
@@ -358,12 +370,36 @@ impl Node {
 
         let len = previous_id.index + (entries.len() as u64);
 
-        // TODO: merge entries into log
-        self.log.extend(entries);
+        // Seek the correct position to append new entries by checking existing
+        // entries along the way. If we find a conflict or an empty slot, we append
+        // from there.
+        for i in 0..entries.len() {
+            let entry = entries.get(i).unwrap();
+            match self.log.term_at(entry.index) {
+                Some(t) if t == entry.term => {
+                    // We already have this entry.
+                    continue;
+                }
+                Some(_) => {
+                    // Rule 3: We found an entry with a conflicting term, so we truncate everything we have
+                    // from that point onward and extend the remaining entries.
+                    self.log.truncate_from(previous_id.index + (i as u64));
+                    self.log.extend(&mut entries[i..].to_vec());
+                    break;
+                }
+                None => {
+                    // Rule 4: We found an empty position, we extend everything received from there.
+                    self.log.extend(&mut entries[i..].to_vec());
+                    break;
+                }
+            }
+        }
 
         if leader_commit > self.commit_index {
-            self.commit_index = self.log.last_index().min(len);
+            self.commit_index = leader_commit.min(len);
         }
+
+        self.election_deadline = self.rng.random_range(self.timeout_range.clone());
 
         self.send_msg(
             outputs,
@@ -378,7 +414,19 @@ impl Node {
         sender_term: Term,
         result: Result<Index, AppendReject>,
     ) {
-        todo!()
+        if self.role != Role::Leader {
+            info!(
+                "Append response received, but no longer leader: {} {} {:?}",
+                sender_id, sender_term, result
+            );
+            return;
+        }
+
+        // TODO:
+        // - next_index / match_index
+        // ???
+
+        todo!();
     }
 
     fn send_msg(&self, outputs: &mut Vec<Output>, to: NodeId, body: Body) {
