@@ -5,6 +5,7 @@ use crate::{
     server::raft::{Entry, Index, LogId, Term},
 };
 
+#[derive(Debug)]
 pub struct Log {
     // Log uses a "boundary" with 1-based indexing
     // This is an alternative to some less-desirable alternatives:

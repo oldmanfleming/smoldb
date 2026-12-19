@@ -16,53 +16,54 @@ use crate::{
     },
 };
 
+#[derive(Debug)]
 pub struct Node {
-    id: NodeId,
-    term: Term,
-    role: Role,
-    peers: HashSet<NodeId>,
-    log: Log,
+    pub(crate) id: NodeId,
+    pub(crate) term: Term,
+    pub(crate) role: Role,
+    pub(crate) peers: HashSet<NodeId>,
+    pub(crate) log: Log,
     /// Term of the highest log entry known to be commited.
-    commit_index: Index,
+    pub(crate) commit_index: Index,
     /// Index of highest log entry applied (and committed).
-    last_applied_index: Index,
+    pub(crate) last_applied_index: Index,
     /// Index of highest log entry to send to that node.
     /// Only maintained by leaders.
-    next_index: HashMap<NodeId, Index>,
+    pub(crate) next_index: HashMap<NodeId, Index>,
     /// Index of highest log entry known to be replicated on node.
     /// Only maintained by leaders.
-    match_index: HashMap<NodeId, Index>,
+    pub(crate) match_index: HashMap<NodeId, Index>,
     /// candidated id that received vote in current term
-    voted_for: Option<NodeId>,
+    pub(crate) voted_for: Option<NodeId>,
     /// Votes received from requested nodes during leader election
-    received_votes: HashSet<NodeId>,
+    pub(crate) received_votes: HashSet<NodeId>,
     /// Determenistic clock used for heartbeats and elections
-    timer: Tick,
+    pub(crate) timer: Tick,
     /// Used for stable and deterministic reproducability in testing
-    rng: ChaCha8Rng,
+    pub(crate) rng: ChaCha8Rng,
     /// Testers can control the range to separate nodes from
     /// having overlapping timeouts.
     /// Must not violate raft's timing requirement (5.6).
     /// Election timeout should be an order of magnatude higher than the heartbeat interval.
-    timeout_range: Range<Tick>,
+    pub(crate) timeout_range: Range<Tick>,
     /// Deadline tick for when an election will occurr on a follower/candidate.
-    election_deadline: Tick,
+    pub(crate) election_deadline: Tick,
     /// Deadline tick for when a heartbeat will occur on a leader
-    heartbeat_deadline: Tick,
+    pub(crate) heartbeat_deadline: Tick,
     /// Must not violate raft's timing requirement (5.6).
     /// Heartbeat interval should be an order of magnatude lower than the election timeout.
-    heartbeat_interval: Tick,
+    pub(crate) heartbeat_interval: Tick,
 }
 
 impl Node {
     pub fn new(
         id: NodeId,
         peers: HashSet<NodeId>,
-        seed: [u8; 32],
+        seed: u64,
         timeout_range: Range<Tick>,
         heartbeat_interval: Tick,
     ) -> Self {
-        let mut rng = ChaCha8Rng::from_seed(seed);
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let election_deadline = rng.random_range(timeout_range.clone());
         Self {
             id,

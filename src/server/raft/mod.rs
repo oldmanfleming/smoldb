@@ -9,6 +9,7 @@ use crate::net::Command;
 
 mod log;
 mod node;
+mod sim;
 
 pub type NodeId = u64;
 pub type Term = u64;
