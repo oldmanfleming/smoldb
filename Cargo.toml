@@ -29,6 +29,7 @@ tempfile = "3.10.0"
 walkdir = "2.4.0"
 crossbeam-utils = "0.8.20"
 panic-control = "0.1.4"
+rstest = "0.29.1"
 
 [[bench]]
 name = "server_bench"

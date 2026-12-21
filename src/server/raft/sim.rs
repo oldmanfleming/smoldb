@@ -6,7 +6,7 @@ mod simulation_tests {
     };
 
     use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
-    use tracing::info;
+    use rstest::rstest;
 
     use crate::server::raft::{Message, NodeId, Output, Role, Term, Tick, node::Node};
 
@@ -126,14 +126,25 @@ mod simulation_tests {
         }
     }
 
-    #[test]
-    fn sample_test() {
-        let n = 3;
-        let seed = 0;
+    const SEED: u64 = 0;
+
+    #[rstest]
+    #[case(3)]
+    #[case(5)]
+    // Assert that beyond an initial minimum number of ticks,
+    // we elect a single leader and that leader remains stably
+    // elected for the remainder of the timeline at the first term.
+    fn leader_election_simple(#[case] cluster_size: u64) {
         let timeout_range = 150..300;
         let heartbeat_interval = 15;
         let msg_delay = 10..20;
-        let mut cluster = Cluster::new(n, seed, timeout_range, heartbeat_interval, msg_delay);
+        let mut cluster = Cluster::new(
+            cluster_size,
+            SEED,
+            timeout_range,
+            heartbeat_interval,
+            msg_delay,
+        );
 
         let mut timeline: Vec<Vec<(NodeId, Term)>> = Vec::new();
         for _ in 0..3000 {
@@ -143,13 +154,10 @@ mod simulation_tests {
             timeline.push(leaders);
         }
 
-        let leaders: Vec<_> = timeline.iter().filter(|tick| !tick.is_empty()).collect();
-        // leader is able to be elected at some point
-        assert!(!leaders.is_empty(), "timeline did not elect a leader");
-        // leader remains stably elected at the first term
-        // until the final tick.
-        let final_tick_leader = timeline.last().unwrap();
-        assert!(final_tick_leader.len() == 1);
-        assert!(final_tick_leader.first().unwrap().1 == 1);
+        let expected_min_ticks = 250;
+        let too_many_leaders = timeline[expected_min_ticks..]
+            .iter()
+            .any(|t| t.len() != 1 || t.first().unwrap().1 != 1);
+        assert!(!too_many_leaders);
     }
 }
