@@ -14,6 +14,8 @@ struct Cluster {
     rng: StdRng,
     timer: Tick,
     msg_delay: Range<u64>,
+    drop_probability: f64,
+    duplicate_probability: f64,
     partitions: Option<Vec<Vec<NodeId>>>,
 }
 
@@ -32,6 +34,8 @@ impl Cluster {
         timeout_range: Range<u64>,
         heartbeat_interval: u64,
         msg_delay: Range<u64>,
+        drop_probability: f64,
+        duplicate_probability: f64,
     ) -> Self {
         let rng = StdRng::seed_from_u64(seed);
         let mut nodes = BTreeMap::new();
@@ -52,6 +56,8 @@ impl Cluster {
             rng,
             timer: 0,
             msg_delay,
+            drop_probability,
+            duplicate_probability,
             partitions: None,
         }
     }
@@ -91,6 +97,10 @@ impl Cluster {
                 && !from_partition.contains(&e.to)
             {
                 info!("skipping msg for partitioned nodes: {:?}", e);
+                continue;
+            }
+            if self.rng.random_bool(self.drop_probability) {
+                info!("dropping msg: {:?}", e);
                 continue;
             }
 
@@ -171,7 +181,9 @@ mod simulation_tests {
     const HEARTBEAT_INTERVAL: u64 = 15;
     const MSG_DELAY: Range<u64> = 10..20;
     const EXPECTED_MIN_ELECTION_TICKS: usize = 250;
-    const EXPECTED_REELECTION_TICKS: usize = 500;
+    const EXPECTED_PROPOGATION_TICKS: usize = 500;
+    const DROP_PROBABILITY: f64 = 0.2;
+    const DUPLICATE_PROBABILITY: f64 = 0.2;
 
     #[rstest]
     #[case(3)]
@@ -183,6 +195,8 @@ mod simulation_tests {
             TIMEOUT_RANGE,
             HEARTBEAT_INTERVAL,
             MSG_DELAY,
+            DROP_PROBABILITY,
+            DUPLICATE_PROBABILITY,
         );
 
         let mut timeline: Vec<Vec<(NodeId, Term)>> = Vec::new();
@@ -212,6 +226,8 @@ mod simulation_tests {
             TIMEOUT_RANGE,
             HEARTBEAT_INTERVAL,
             MSG_DELAY,
+            DROP_PROBABILITY,
+            DUPLICATE_PROBABILITY,
         );
 
         for _ in 0..EXPECTED_MIN_ELECTION_TICKS {
@@ -228,7 +244,7 @@ mod simulation_tests {
 
         cluster.partition(vec![vec![*first_leader], followers]);
 
-        for _ in 0..EXPECTED_REELECTION_TICKS {
+        for _ in 0..EXPECTED_PROPOGATION_TICKS {
             cluster.tick_all();
             cluster.deliver_due();
         }
@@ -251,7 +267,7 @@ mod simulation_tests {
 
         cluster.heal();
 
-        for _ in 0..250 {
+        for _ in 0..EXPECTED_PROPOGATION_TICKS {
             cluster.tick_all();
             cluster.deliver_due();
         }
@@ -276,6 +292,8 @@ mod simulation_tests {
             TIMEOUT_RANGE,
             HEARTBEAT_INTERVAL,
             MSG_DELAY,
+            DROP_PROBABILITY,
+            DUPLICATE_PROBABILITY,
         );
 
         for _ in 0..EXPECTED_MIN_ELECTION_TICKS {
@@ -287,7 +305,7 @@ mod simulation_tests {
         let (first_leader, first_term) = leaders.first().unwrap();
         assert!(*first_term == 1);
 
-        let followers: Vec<_> = cluster.followers().iter().map(|(id, term)| *id).collect();
+        let followers: Vec<_> = cluster.followers().iter().map(|(id, _)| *id).collect();
         assert!(followers.len() as u64 + 1 == cluster_size);
 
         // isolate the first follower
@@ -297,7 +315,7 @@ mod simulation_tests {
         majority_partition.append(&mut followers[1..].to_vec());
         cluster.partition(vec![majority_partition, isolated_partition]);
 
-        for _ in 0..EXPECTED_REELECTION_TICKS {
+        for _ in 0..EXPECTED_PROPOGATION_TICKS {
             cluster.tick_all();
             cluster.deliver_due();
         }
@@ -322,7 +340,7 @@ mod simulation_tests {
 
         cluster.heal();
 
-        for _ in 0..EXPECTED_REELECTION_TICKS {
+        for _ in 0..EXPECTED_PROPOGATION_TICKS {
             cluster.tick_all();
             cluster.deliver_due();
         }
