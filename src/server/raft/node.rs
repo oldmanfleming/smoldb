@@ -122,7 +122,7 @@ impl Node {
                     self.term += 1;
                     self.role = Role::Candidate;
                     self.received_votes = HashSet::from([self.id]);
-                    self.voted_for = None;
+                    self.voted_for = Some(self.id);
                     self.reset_election_deadline();
                     for peer in self.peers.iter() {
                         self.send_msg(&mut results, *peer, Body::RequestVote { last_id });
@@ -157,6 +157,7 @@ impl Node {
             self.term = sender_term;
             self.role = Role::Follower;
             self.voted_for = None;
+            self.reset_election_deadline();
         }
 
         let mut outputs = vec![];
@@ -250,6 +251,7 @@ impl Node {
 
         info!("granting vote to {}", sender_id);
 
+        self.voted_for = Some(sender_id);
         self.reset_election_deadline();
 
         self.send_msg(
@@ -504,7 +506,7 @@ impl Node {
     }
 
     fn reset_election_deadline(&mut self) {
-        self.election_deadline = self.rng.random_range(self.timeout_range.clone());
+        self.election_deadline = self.timer + self.rng.random_range(self.timeout_range.clone());
     }
 
     fn send_msg(&self, outputs: &mut Vec<Output>, to: NodeId, body: Body) {

@@ -37,7 +37,13 @@ mod simulation_tests {
             let mut nodes = BTreeMap::new();
             for id in 0..n {
                 let peers = (0..n).filter(|x| *x != id).collect();
-                let node = Node::new(id, peers, seed, timeout_range.clone(), heartbeat_interval);
+                let node = Node::new(
+                    id,
+                    peers,
+                    seed + id,
+                    timeout_range.clone(),
+                    heartbeat_interval,
+                );
                 nodes.insert(id, node);
             }
             Self {
@@ -67,13 +73,14 @@ mod simulation_tests {
                 }
             }
             self.check_invariants();
+            self.timer += 1;
         }
 
         pub fn deliver_due(&mut self) {
             let (mut to_send, mut remaining): (Vec<Envelope>, Vec<Envelope>) = self
                 .in_flight
                 .drain(..)
-                .partition(|x| x.deliver_at >= self.timer);
+                .partition(|x| x.deliver_at <= self.timer);
             to_send.shuffle(&mut self.rng);
             for e in to_send {
                 let node = self
@@ -104,8 +111,9 @@ mod simulation_tests {
             let mut seen = HashSet::new();
             assert!(
                 !leaders.iter().any(|l| !seen.insert(l.1)),
-                "more than one leader found for the same term {:?}",
-                leaders
+                "more than one leader found for the same term {:?} at {}",
+                leaders,
+                self.timer
             );
         }
 
@@ -127,14 +135,21 @@ mod simulation_tests {
         let msg_delay = 10..20;
         let mut cluster = Cluster::new(n, seed, timeout_range, heartbeat_interval, msg_delay);
 
-        let ticks = 3000;
         let mut timeline: Vec<Vec<(NodeId, Term)>> = Vec::new();
-        for _ in 0..ticks {
+        for _ in 0..3000 {
             cluster.tick_all();
             cluster.deliver_due();
-            timeline.push(cluster.leaders());
+            let leaders = cluster.leaders();
+            timeline.push(leaders);
         }
-        info!("timeline:");
-        info!("{:?}", timeline);
+
+        let leaders: Vec<_> = timeline.iter().filter(|tick| !tick.is_empty()).collect();
+        // leader is able to be elected at some point
+        assert!(!leaders.is_empty(), "timeline did not elect a leader");
+        // leader remains stably elected at the first term
+        // until the final tick.
+        let final_tick_leader = timeline.last().unwrap();
+        assert!(final_tick_leader.len() == 1);
+        assert!(final_tick_leader.first().unwrap().1 == 1);
     }
 }
