@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
 
@@ -21,7 +21,7 @@ pub struct Node {
     pub(crate) id: NodeId,
     pub(crate) term: Term,
     pub(crate) role: Role,
-    pub(crate) peers: HashSet<NodeId>,
+    pub(crate) peers: BTreeSet<NodeId>,
     pub(crate) log: Log,
     /// Term of the highest log entry known to be commited.
     pub(crate) commit_index: Index,
@@ -29,14 +29,14 @@ pub struct Node {
     pub(crate) last_applied_index: Index,
     /// Index of highest log entry to send to that node.
     /// Only maintained by leaders.
-    pub(crate) next_index: HashMap<NodeId, Index>,
+    pub(crate) next_index: BTreeMap<NodeId, Index>,
     /// Index of highest log entry known to be replicated on node.
     /// Only maintained by leaders.
-    pub(crate) match_index: HashMap<NodeId, Index>,
+    pub(crate) match_index: BTreeMap<NodeId, Index>,
     /// candidated id that received vote in current term
     pub(crate) voted_for: Option<NodeId>,
     /// Votes received from requested nodes during leader election
-    pub(crate) received_votes: HashSet<NodeId>,
+    pub(crate) received_votes: BTreeSet<NodeId>,
     /// Determenistic clock used for heartbeats and elections
     pub(crate) timer: Tick,
     /// Used for stable and deterministic reproducability in testing
@@ -58,7 +58,7 @@ pub struct Node {
 impl Node {
     pub fn new(
         id: NodeId,
-        peers: HashSet<NodeId>,
+        peers: BTreeSet<NodeId>,
         seed: u64,
         timeout_range: Range<Tick>,
         heartbeat_interval: Tick,
@@ -73,10 +73,10 @@ impl Node {
             log: Log::new(),
             commit_index: 0,
             last_applied_index: 0,
-            next_index: HashMap::new(),
-            match_index: HashMap::new(),
+            next_index: BTreeMap::new(),
+            match_index: BTreeMap::new(),
             voted_for: None,
-            received_votes: HashSet::new(),
+            received_votes: BTreeSet::new(),
             timer: 0,
             rng,
             timeout_range,
@@ -121,7 +121,7 @@ impl Node {
                     );
                     self.term += 1;
                     self.role = Role::Candidate;
-                    self.received_votes = HashSet::from([self.id]);
+                    self.received_votes = BTreeSet::from([self.id]);
                     self.voted_for = Some(self.id);
                     self.reset_election_deadline();
                     for peer in self.peers.iter() {
@@ -293,7 +293,9 @@ impl Node {
         info!("received vote from {} ", sender_id);
         self.received_votes.insert(sender_id);
 
-        if self.received_votes.len() <= self.peers.len() / 2 {
+        // Note: peers is one less than cluster size.
+        let majority = self.peers.len().div_ceil(2) + 1;
+        if self.received_votes.len() < majority {
             info!(
                 "not enough votes to become leader {} / {}",
                 self.received_votes.len(),
@@ -309,12 +311,12 @@ impl Node {
         );
 
         self.role = Role::Leader;
-        self.next_index = HashMap::new();
+        self.next_index = BTreeMap::new();
         let last_index = self.log.last_index();
         for peer in self.peers.iter() {
             self.next_index.insert(*peer, last_index);
         }
-        self.match_index = HashMap::new();
+        self.match_index = BTreeMap::new();
         self.heartbeat_deadline = self.timer; // heartbeat immediatly on next tick (or should we just heartbeat here?)
     }
 
@@ -407,6 +409,7 @@ impl Node {
         }
 
         self.reset_election_deadline();
+        self.role = Role::Follower;
 
         self.send_msg(
             outputs,
