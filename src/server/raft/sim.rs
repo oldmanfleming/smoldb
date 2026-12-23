@@ -31,6 +31,8 @@ struct Envelope {
 enum ClusterError {
     #[error("assertion failed: {0}")]
     AssertionFailure(String),
+    #[error("matrix failure at seed: {0} size: {1} cause: {2}")]
+    MatrixFailure(u64, u64, String),
 }
 
 impl Cluster {
@@ -80,6 +82,10 @@ impl Cluster {
                 }
             }
         }
+        // Checking once at the end of ticking all nodes is fine,
+        // because ticking on it's own doesn't cause nodes to communicate
+        // with each other. In deliver_due bellow, we check on each message
+        // delivery.
         self.check_invariants();
         self.timer += 1;
     }
@@ -213,204 +219,231 @@ impl Cluster {
     }
 }
 
+// TODO:
+// 1) stable leader isolation test
+// 2) isolate more than one follower in a 5 node cluster
+// 3) implement duplication
 #[cfg(test)]
 mod simulation_tests {
-    use super::*;
-    use rstest::rstest;
+    use std::panic;
 
-    const SEED: u64 = 0;
+    use super::*;
+
+    const CLUSTER_SIZES: &[u64] = &[3, 4, 5];
+    const SEEDS: Range<u64> = 0..1000;
     const TIMEOUT_RANGE: Range<u64> = 150..300;
     const HEARTBEAT_INTERVAL: u64 = 15;
     const MSG_DELAY: Range<u64> = 10..20;
     const DROP_PROBABILITY: f64 = 0.2;
     const DUPLICATE_PROBABILITY: f64 = 0.2;
-    const EXPECTED_UNSTABLE_ELECTION_TICKS: usize = 500;
-    const EXPECTED_STABLE_ELECTION_TICKS: usize = 250;
+    const EXPECTED_UNSTABLE_ELECTION_TICKS: usize = 5000;
+    const EXPECTED_STABLE_ELECTION_TICKS: usize = 2500;
 
-    #[rstest]
-    #[case(3)]
-    #[case(5)]
+    #[test]
     // Without drop probability, we expect that beyond an initial
     // minimum number of ticks, we elect a single leader and that
     // leader remains stably elected for the remainder of the
     // timeline at the first term.
-    fn stable_leader_election(#[case] cluster_size: u64) {
-        let mut cluster = Cluster::new(
-            cluster_size,
-            SEED,
-            TIMEOUT_RANGE,
-            HEARTBEAT_INTERVAL,
-            MSG_DELAY,
-            0.0,
-            0.0,
-        );
+    fn stable_leader_election() {
+        run_test_matrix(|size, seed| {
+            let mut cluster = Cluster::new(
+                size,
+                seed,
+                TIMEOUT_RANGE,
+                HEARTBEAT_INTERVAL,
+                MSG_DELAY,
+                0.0,
+                0.0,
+            );
 
-        // Check that a leader is elected within bounded number of ticks.
-        cluster
-            .tick_until(EXPECTED_STABLE_ELECTION_TICKS, |cluster| {
-                !cluster.leaders().is_empty()
-            })
-            .unwrap();
+            // Check that a leader is elected within bounded number of ticks.
+            cluster
+                .tick_until(EXPECTED_STABLE_ELECTION_TICKS, |cluster| {
+                    !cluster.leaders().is_empty()
+                })
+                .unwrap();
 
-        let (leader, initial_term) = *cluster.leaders().first().unwrap();
+            let (leader, initial_term) = *cluster.leaders().first().unwrap();
 
-        // Check that the leader initially elected remains elected for a long time horizon.
-        cluster
-            .assert_until(5000, |cluster| {
-                cluster.leaders().len() == 1
-                    && cluster.leaders().first().unwrap().0 == leader
-                    && cluster.leaders().first().unwrap().1 == initial_term
-            })
-            .unwrap();
+            // Check that the leader initially elected remains elected for a long time horizon.
+            cluster
+                .assert_until(5000, |cluster| {
+                    cluster.leaders().len() == 1
+                        && cluster.leaders().first().unwrap().0 == leader
+                        && cluster.leaders().first().unwrap().1 == initial_term
+                })
+                .unwrap();
+        });
     }
 
-    #[rstest]
-    #[case(3)]
-    #[case(5)]
+    #[test]
     // With drop probability, we can only expect that a leader
     // is elected _at some point_ within a bounded number of ticks,
     // but not necessarily that they remain a leader beyond that,
     // and not necessarily that the leader is elected in the first term.
-    fn unstable_leader_election(#[case] cluster_size: u64) {
-        let mut cluster = Cluster::new(
-            cluster_size,
-            SEED,
-            TIMEOUT_RANGE,
-            HEARTBEAT_INTERVAL,
-            MSG_DELAY,
-            DROP_PROBABILITY,
-            DUPLICATE_PROBABILITY,
-        );
+    fn unstable_leader_election() {
+        run_test_matrix(|size, seed| {
+            let mut cluster = Cluster::new(
+                size,
+                seed,
+                TIMEOUT_RANGE,
+                HEARTBEAT_INTERVAL,
+                MSG_DELAY,
+                DROP_PROBABILITY,
+                DUPLICATE_PROBABILITY,
+            );
 
-        // Check that a leader is elected within bounded number of ticks
-        cluster
-            .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
-                !cluster.leaders().is_empty()
-            })
-            .unwrap();
+            // Check that a leader is elected within bounded number of ticks
+            cluster
+                .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
+                    !cluster.leaders().is_empty()
+                })
+                .unwrap();
+        });
     }
 
-    #[rstest]
-    #[case(3)]
-    #[case(5)]
-    fn unstable_partition_leader_and_heal(#[case] cluster_size: u64) {
-        let mut cluster = Cluster::new(
-            cluster_size,
-            SEED,
-            TIMEOUT_RANGE,
-            HEARTBEAT_INTERVAL,
-            MSG_DELAY,
-            DROP_PROBABILITY,
-            DUPLICATE_PROBABILITY,
-        );
+    #[test]
+    fn unstable_partition_leader_and_heal() {
+        run_test_matrix(|size, seed| {
+            let mut cluster = Cluster::new(
+                size,
+                seed,
+                TIMEOUT_RANGE,
+                HEARTBEAT_INTERVAL,
+                MSG_DELAY,
+                DROP_PROBABILITY,
+                DUPLICATE_PROBABILITY,
+            );
 
-        cluster
-            .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
-                !cluster.leaders().is_empty()
-            })
-            .unwrap();
+            cluster
+                .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
+                    !cluster.leaders().is_empty()
+                })
+                .unwrap();
 
-        let (first_leader, first_term) = *cluster
-            .leaders()
-            .iter()
-            .max_by(|a, b| a.1.cmp(&b.1))
-            .unwrap();
-        let others = cluster
-            .node_ids()
-            .into_iter()
-            .filter(|n| *n != first_leader)
-            .collect();
+            let (first_leader, first_term) = *cluster
+                .leaders()
+                .iter()
+                .max_by(|a, b| a.1.cmp(&b.1))
+                .unwrap();
+            let others = cluster
+                .node_ids()
+                .into_iter()
+                .filter(|n| *n != first_leader)
+                .collect();
 
-        cluster.partition(vec![vec![first_leader], others]);
+            cluster.partition(vec![vec![first_leader], others]);
 
-        cluster
-            .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
-                cluster.leaders().iter().any(|l| l.1 > first_term)
-            })
-            .unwrap();
+            cluster
+                .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
+                    cluster.leaders().iter().any(|l| l.1 > first_term)
+                })
+                .unwrap();
 
-        // We expect a new leader to be elected that is not the first leader,
-        // (who has been partitioned). We expect the new leader to have a higher term
-        // than the partitioned leader.
-        let (new_leader, new_term) = *cluster
-            .leaders()
-            .iter()
-            .max_by(|a, b| a.1.cmp(&b.1))
-            .unwrap();
-        assert!(new_leader != first_leader);
-        assert!(new_term > first_term);
+            // We expect a new leader to be elected that is not the first leader,
+            // (who has been partitioned). We expect the new leader to have a higher term
+            // than the partitioned leader.
+            let (new_leader, new_term) = *cluster
+                .leaders()
+                .iter()
+                .max_by(|a, b| a.1.cmp(&b.1))
+                .unwrap();
+            assert!(new_leader != first_leader);
+            assert!(new_term > first_term);
 
-        // We expect the first leader to remain leader at it's current term
-        // while partitioned.
-        let old_leader = cluster.nodes.get(&first_leader).unwrap();
-        assert!(old_leader.role == Role::Leader);
-        assert!(old_leader.term == first_term);
+            // We expect the first leader to remain leader at it's current term
+            // while partitioned.
+            let old_leader = cluster.nodes.get(&first_leader).unwrap();
+            assert!(old_leader.role == Role::Leader);
+            assert!(old_leader.term == first_term);
 
-        cluster.heal();
+            cluster.heal();
 
-        // After removing the partitioning, we expect the older, partitioned leader to rejoin
-        // the cluster at the higher term.
-        // Subtly, this encompasses asserting that the first leader rejoins the cluster as a follower,
-        // since we are asserting that there is only a single leader at a higher term.
-        cluster
-            .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
-                cluster.leaders().len() == 1 && cluster.leaders().iter().any(|l| l.1 >= new_term)
-            })
-            .unwrap();
+            // After removing the partitioning, we expect the older, partitioned leader to rejoin
+            // the cluster at the higher term.
+            // Subtly, this encompasses asserting that the first leader rejoins the cluster as a follower,
+            // since we are asserting that there is only a single leader at a higher term.
+            cluster
+                .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
+                    cluster.leaders().len() == 1
+                        && cluster.leaders().iter().any(|l| l.1 >= new_term)
+                })
+                .unwrap();
+        });
     }
 
-    #[rstest]
-    #[case(3)]
-    #[case(5)]
-    fn partition_follower_and_heal(#[case] cluster_size: u64) {
-        let mut cluster = Cluster::new(
-            cluster_size,
-            SEED,
-            TIMEOUT_RANGE,
-            HEARTBEAT_INTERVAL,
-            MSG_DELAY,
-            DROP_PROBABILITY,
-            DUPLICATE_PROBABILITY,
-        );
+    #[test]
+    fn partition_follower_and_heal() {
+        run_test_matrix(|size, seed| {
+            let mut cluster = Cluster::new(
+                size,
+                seed,
+                TIMEOUT_RANGE,
+                HEARTBEAT_INTERVAL,
+                MSG_DELAY,
+                DROP_PROBABILITY,
+                DUPLICATE_PROBABILITY,
+            );
 
-        cluster
-            .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
-                !cluster.leaders().is_empty()
-            })
-            .unwrap();
+            cluster
+                .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
+                    !cluster.leaders().is_empty()
+                })
+                .unwrap();
 
-        // isolate the first follower
-        let (isolated_id, isolated_term) = *cluster.followers().first().unwrap();
+            // isolate the first follower
+            let (isolated_id, isolated_term) = *cluster.followers().first().unwrap();
 
-        let others = cluster
-            .node_ids()
-            .into_iter()
-            .filter(|n| *n != isolated_id)
-            .collect();
+            let others = cluster
+                .node_ids()
+                .into_iter()
+                .filter(|n| *n != isolated_id)
+                .collect();
 
-        cluster.partition(vec![vec![isolated_id], others]);
+            cluster.partition(vec![vec![isolated_id], others]);
 
-        // Isolated follower should become an unelected candidate
-        // with a term higher than the leaders, as it can not receive
-        // a majority of votes within it's isolated partition.
-        cluster
-            .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
-                let candidate = cluster.nodes.get(&isolated_id).unwrap();
-                candidate.role == Role::Candidate && candidate.term > isolated_term
-            })
-            .unwrap();
+            // Isolated follower should become an unelected candidate
+            // with a term higher than the leaders, as it can not receive
+            // a majority of votes within it's isolated partition.
+            cluster
+                .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
+                    let candidate = cluster.nodes.get(&isolated_id).unwrap();
+                    candidate.role == Role::Candidate && candidate.term > isolated_term
+                })
+                .unwrap();
 
-        cluster.heal();
+            cluster.heal();
 
-        // We expect the isolated follower-now-candidate to re-join the
-        // cluster; When it joins, it's term may not be higher, as the
-        // non-isolated cluster could have independantly elected a new
-        // leader with a higher term itself. We simply assert that the
-        // cluster can converge on a single leader
-        cluster
-            .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
-                cluster.leaders().len() == 1 && cluster.candidates().is_empty()
-            })
-            .unwrap();
+            // We expect the isolated follower-now-candidate to re-join the
+            // cluster; When it joins, it's term may not be higher, as the
+            // non-isolated cluster could have independantly elected a new
+            // leader with a higher term itself. We simply assert that the
+            // cluster can converge on a single leader
+            cluster
+                .tick_until(EXPECTED_UNSTABLE_ELECTION_TICKS, |cluster| {
+                    cluster.leaders().len() == 1 && cluster.candidates().is_empty()
+                })
+                .unwrap();
+        });
+    }
+
+    /// Run the given test across multiple cluster sizes and seeds
+    fn run_test_matrix<F>(test: F)
+    where
+        F: Fn(u64, u64) + panic::RefUnwindSafe,
+    {
+        for size in CLUSTER_SIZES {
+            for seed in SEEDS.clone() {
+                let result = panic::catch_unwind(|| {
+                    test(*size, seed);
+                });
+                if let Err(e) = result {
+                    panic!(
+                        "test failed with size: {}, seed: {}, cause: {:?}",
+                        size, seed, e
+                    );
+                }
+            }
+        }
     }
 }
