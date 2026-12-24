@@ -41,7 +41,7 @@ pub struct Entry {
     pub command: Command,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub from: NodeId,
     pub to: NodeId,
@@ -49,7 +49,7 @@ pub struct Message {
     pub body: Body,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Body {
     RequestVote {
         last_id: LogId,
@@ -67,7 +67,7 @@ pub enum Body {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum VoteReject {
     StaleTerm,
     LogBehind {
@@ -77,7 +77,7 @@ pub enum VoteReject {
     AlreadyVoted,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AppendReject {
     StaleTerm,
     LogBehind {
@@ -90,6 +90,7 @@ pub enum AppendReject {
     },
 }
 
+#[derive(Debug, Clone)]
 pub enum Output {
     Send(Message),
     Persist,

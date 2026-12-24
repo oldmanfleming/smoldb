@@ -68,18 +68,17 @@ impl Cluster {
     fn tick_all(&mut self) {
         let mut nodes: Vec<&mut Node> = self.nodes.values_mut().collect();
         nodes.shuffle(&mut self.rng);
+        let mut outputs = vec![];
         for node in nodes {
-            let outputs = node.tick();
-            for output in outputs {
-                match output {
-                    Output::Send(msg) => self.in_flight.push(Envelope {
-                        from: msg.from,
-                        to: msg.to,
-                        msg,
-                        deliver_at: self.timer + self.rng.random_range(self.msg_delay.clone()),
-                    }),
-                    _ => todo!(),
+            outputs.append(&mut node.tick());
+        }
+        for output in outputs {
+            match output {
+                Output::Send(msg) => {
+                    let mut envelopes = self.msg_to_envelopes(msg);
+                    self.in_flight.append(&mut envelopes)
                 }
+                _ => todo!(),
             }
         }
         // Checking once at the end of ticking all nodes is fine,
@@ -118,18 +117,31 @@ impl Cluster {
             let outputs = node.step(e.msg);
             for output in outputs {
                 match output {
-                    Output::Send(msg) => remaining.push(Envelope {
-                        from: msg.from,
-                        to: msg.to,
-                        msg,
-                        deliver_at: self.timer + self.rng.random_range(self.msg_delay.clone()),
-                    }),
+                    Output::Send(msg) => remaining.append(&mut self.msg_to_envelopes(msg)),
                     _ => todo!(),
                 }
             }
             self.check_invariants();
         }
         self.in_flight = remaining;
+    }
+
+    fn msg_to_envelopes(&mut self, msg: Message) -> Vec<Envelope> {
+        let mut instances = 1;
+        if self.rng.random_bool(self.duplicate_probability) {
+            info!("duplicating msg: {:?}", msg);
+            instances += 1;
+        }
+        let mut envelopes = vec![];
+        for _ in 0..instances {
+            envelopes.push(Envelope {
+                from: msg.from,
+                to: msg.to,
+                msg: msg.clone(),
+                deliver_at: self.timer + self.rng.random_range(self.msg_delay.clone()),
+            })
+        }
+        envelopes
     }
 
     fn partition(&mut self, partitions: Vec<Vec<NodeId>>) {
@@ -221,7 +233,6 @@ impl Cluster {
 
 // TODO:
 // 1) isolate more than one follower in a 5 node cluster
-// 2) implement duplication
 #[cfg(test)]
 mod simulation_tests {
     use std::panic;
@@ -233,8 +244,10 @@ mod simulation_tests {
     const TIMEOUT_RANGE: Range<u64> = 150..300;
     const HEARTBEAT_INTERVAL: u64 = 15;
     const MSG_DELAY: Range<u64> = 10..20;
-    const DROP_PROBABILITY: f64 = 0.2;
-    const DUPLICATE_PROBABILITY: f64 = 0.2;
+    const UNSTABLE_DROP_PROBABILITY: f64 = 0.2;
+    const UNSTABLE_DUPLICATE_PROBABILITY: f64 = 0.2;
+    const STABLE_DROP_PROBABILITY: f64 = 0.0;
+    const STABLE_DUPLICATE_PROBABILITY: f64 = 1.0;
 
     // --- Assertion values ---
     const MARGIN: u64 = 30;
@@ -258,10 +271,10 @@ mod simulation_tests {
     const UNSTABLE_ISOLATED_CANDIDATE: u64 = TIMEOUT_RANGE.end + MARGIN;
 
     #[test]
-    // Without drop probability, we expect that beyond an initial
-    // minimum number of ticks, we elect a single leader and that
-    // leader remains stably elected for the remainder of the
-    // timeline at the first term.
+    // Without drop probability, and with full duplicate probability,
+    // we expect that beyond an initial minimum number of ticks,
+    // we elect a single leader and that leader remains stably elected
+    // for the remainder of the timeline at it's initially elected term.
     fn stable_leader_election() {
         run_test_matrix(|size, seed| {
             let mut cluster = Cluster::new(
@@ -270,8 +283,8 @@ mod simulation_tests {
                 TIMEOUT_RANGE,
                 HEARTBEAT_INTERVAL,
                 MSG_DELAY,
-                0.0,
-                0.0,
+                STABLE_DROP_PROBABILITY,
+                STABLE_DUPLICATE_PROBABILITY,
             );
 
             // Check that a leader is elected within bounded number of ticks.
@@ -307,8 +320,8 @@ mod simulation_tests {
                 TIMEOUT_RANGE,
                 HEARTBEAT_INTERVAL,
                 MSG_DELAY,
-                DROP_PROBABILITY,
-                DUPLICATE_PROBABILITY,
+                UNSTABLE_DROP_PROBABILITY,
+                UNSTABLE_DUPLICATE_PROBABILITY,
             );
 
             // Check that a leader is elected within bounded number of ticks
@@ -329,8 +342,8 @@ mod simulation_tests {
                 TIMEOUT_RANGE,
                 HEARTBEAT_INTERVAL,
                 MSG_DELAY,
-                0.0,
-                0.0,
+                STABLE_DROP_PROBABILITY,
+                STABLE_DUPLICATE_PROBABILITY,
             );
 
             cluster
@@ -415,8 +428,8 @@ mod simulation_tests {
                 TIMEOUT_RANGE,
                 HEARTBEAT_INTERVAL,
                 MSG_DELAY,
-                DROP_PROBABILITY,
-                DUPLICATE_PROBABILITY,
+                UNSTABLE_DROP_PROBABILITY,
+                UNSTABLE_DUPLICATE_PROBABILITY,
             );
 
             cluster
@@ -485,8 +498,8 @@ mod simulation_tests {
                 TIMEOUT_RANGE,
                 HEARTBEAT_INTERVAL,
                 MSG_DELAY,
-                DROP_PROBABILITY,
-                DUPLICATE_PROBABILITY,
+                UNSTABLE_DROP_PROBABILITY,
+                UNSTABLE_DUPLICATE_PROBABILITY,
             );
 
             cluster
