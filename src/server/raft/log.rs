@@ -42,13 +42,16 @@ impl Log {
     /// Expects term to exist in the log
     pub fn first_index_of_term(&self, term: Term) -> Index {
         let mut found_start = false;
-        for (i, e) in self.entries.iter().rev().enumerate() {
+        for e in self.entries.iter().rev() {
             if e.term == term {
                 found_start = true;
             }
             if found_start && e.term != term {
-                return (i + 1) as u64;
+                return e.index + 1;
             }
+        }
+        if found_start && term != self.boundary.term {
+            return self.boundary.index + 1;
         }
         if term == self.boundary.term {
             return self.boundary.index;
