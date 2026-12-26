@@ -314,9 +314,12 @@ impl Node {
         self.next_index = BTreeMap::new();
         let last_index = self.log.last_index();
         for peer in self.peers.iter() {
-            self.next_index.insert(*peer, last_index);
+            self.next_index.insert(*peer, last_index + 1);
         }
         self.match_index = BTreeMap::new();
+        for peer in self.peers.iter() {
+            self.match_index.insert(*peer, 0);
+        }
         self.heartbeat_deadline = self.timer; // heartbeat immediatly on next tick (or should we just heartbeat here?)
     }
 
@@ -340,6 +343,11 @@ impl Node {
                 },
             );
         }
+
+        // We should reset the election deadline, even if we have a stale or
+        // inconsistent log as determined below.
+        self.reset_election_deadline();
+        self.role = Role::Follower;
 
         // Rule 2a: Check if our log is behind.
         // We cannot append new entries as that would create a gap in the log.
@@ -392,7 +400,7 @@ impl Node {
                 Some(_) => {
                     // Rule 3: We found an entry with a conflicting term, so we truncate everything we have
                     // from that point onward and extend the remaining entries.
-                    self.log.truncate_from(previous_id.index + (i as u64));
+                    self.log.truncate_from(entry.index);
                     self.log.extend(&mut entries[i..].to_vec());
                     break;
                 }
@@ -408,9 +416,6 @@ impl Node {
             self.commit_index = leader_commit.min(len);
         }
 
-        self.reset_election_deadline();
-        self.role = Role::Follower;
-
         self.send_msg(
             outputs,
             sender_id,
@@ -422,11 +427,16 @@ impl Node {
     fn handle_append_response(
         &mut self,
         sender_id: NodeId,
-        _sender_term: Term, // TODO: Do we need to use this?
+        sender_term: Term,
         result: Result<Index, AppendReject>,
     ) {
         if self.role != Role::Leader {
             info!("Append response received, but no longer leader");
+            return;
+        }
+
+        if sender_term < self.term {
+            info!("Append response received, for older term");
             return;
         }
 
@@ -438,14 +448,14 @@ impl Node {
             Ok(index) => {
                 match self.next_index.get(&sender_id) {
                     Some(i) if *i < index => {
-                        self.next_index.insert(sender_id, index);
+                        self.next_index.insert(sender_id, index + 1);
                     }
                     Some(i) => info!(
                         "Received append entries response, but index is lower than current next {} {}",
                         index, i
                     ),
                     None => {
-                        self.next_index.insert(sender_id, index);
+                        self.next_index.insert(sender_id, index + 1);
                     }
                 };
                 match self.match_index.get(&sender_id) {
@@ -480,14 +490,14 @@ impl Node {
                 info!("Append was rejected because log is behind: {}", last_id);
                 match self.next_index.get(&sender_id) {
                     Some(i) if *i > last_id.index => {
-                        self.next_index.insert(sender_id, last_id.index);
+                        self.next_index.insert(sender_id, last_id.index + 1);
                     }
                     Some(i) => info!(
                         "Index of conflicting entry is higher than current next {} {}",
                         last_id.index, i
                     ),
                     None => {
-                        self.next_index.insert(sender_id, last_id.index);
+                        self.next_index.insert(sender_id, last_id.index + 1);
                     }
                 };
             }
@@ -501,6 +511,7 @@ impl Node {
         // set commitIndex = N (§5.3, §5.4).
         let n = self.commit_index + 1;
         let mut values: Vec<&Index> = self.match_index.values().collect();
+        values.push(&self.commit_index);
         values.sort_unstable_by(|a, b| b.cmp(a));
         let majority = *values[values.len() / 2];
         if majority >= n && self.log.term_at(n) == Some(self.term) {
