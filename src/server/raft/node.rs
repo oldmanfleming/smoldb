@@ -16,6 +16,8 @@ use crate::{
     },
 };
 
+const MAX_HEARTBEAT_ENTRIES: usize = 1000;
+
 #[derive(Debug)]
 pub struct Node {
     pub(crate) id: NodeId,
@@ -92,24 +94,8 @@ impl Node {
         match self.role {
             Role::Leader => {
                 if self.timer >= self.heartbeat_deadline {
-                    let previous_id = self.log.last_id();
-                    info!("sending heartbeat at log {:?}", previous_id);
-                    self.heartbeat_deadline = self.timer + self.heartbeat_interval;
-                    for peer in self.peers.iter() {
-                        self.send_msg(
-                            &mut results,
-                            *peer,
-                            Body::AppendEntries {
-                                previous_id,
-                                leader_commit: self.commit_index,
-                                entries: vec![],
-                            },
-                        );
-                    }
+                    self.send_append_entries(&mut results);
                 }
-
-                // TODO: If last log index ≥ nextIndex for a follower: send
-                // AppendEntries RPC with log entries starting at nextIndex
             }
             Role::Follower | Role::Candidate => {
                 if self.timer >= self.election_deadline {
@@ -170,7 +156,7 @@ impl Node {
                 last_id: sender_last_id,
             } => self.handle_vote_request(&mut outputs, sender_id, sender_term, sender_last_id),
             Body::RequestVoteResponse { result } => {
-                self.handle_vote_response(sender_id, sender_term, result)
+                self.handle_vote_response(&mut outputs, sender_id, sender_term, result)
             }
             Body::AppendEntries {
                 previous_id,
@@ -185,17 +171,21 @@ impl Node {
                 entries,
             ),
             Body::AppendEntriesResponse { result } => {
-                self.handle_append_response(sender_id, sender_term, result)
+                self.handle_append_response(&mut outputs, sender_id, sender_term, result)
             }
         }
 
         outputs
     }
 
-    pub fn propose(&mut self, _cmd: Command) -> Result<(Index, Term, Vec<Output>), ProposeError> {
-        // TODO: If leader, append entry to local log,
-        // respond after entry applied to state machine (§5.3)
-        todo!();
+    pub fn propose(&mut self, cmd: Command) -> Result<(Index, Term, Vec<Output>), ProposeError> {
+        if self.role != Role::Leader {
+            return Err(ProposeError::NotLeader);
+        }
+        let id = self.log.append(self.term, cmd);
+        let mut outputs = vec![];
+        self.send_append_entries(&mut outputs);
+        Ok((id.index, id.term, outputs))
     }
 
     #[instrument(skip_all, fields(sender_id, sender_term, sender_last_id))]
@@ -268,6 +258,7 @@ impl Node {
     #[instrument(skip_all, fields(sender_id, sender_term, result))]
     fn handle_vote_response(
         &mut self,
+        outputs: &mut Vec<Output>,
         sender_id: NodeId,
         sender_term: Term,
         result: Result<(), VoteReject>,
@@ -324,7 +315,7 @@ impl Node {
         for peer in self.peers.iter() {
             self.match_index.insert(*peer, 0);
         }
-        self.heartbeat_deadline = self.timer; // heartbeat immediatly on next tick (or should we just heartbeat here?)
+        self.send_append_entries(outputs);
     }
 
     #[instrument(skip_all, fields(sender_id, sender_term, previous_id, leader_commit))]
@@ -430,6 +421,7 @@ impl Node {
     #[instrument(skip_all, fields(sender_id, sender_term, result))]
     fn handle_append_response(
         &mut self,
+        outputs: &mut Vec<Output>,
         sender_id: NodeId,
         sender_term: Term,
         result: Result<Index, AppendReject>,
@@ -488,38 +480,78 @@ impl Node {
             }
             Err(AppendReject::ConflictingEntry { first_id }) => {
                 info!("Append was rejected from conflicting entry: {}", first_id);
-                match self.next_index.get(&sender_id) {
-                    Some(i) if *i > first_id.index => {
-                        self.next_index.insert(sender_id, first_id.index);
-                    }
-                    Some(i) => info!(
+                let next_index = *self
+                    .next_index
+                    .get(&sender_id)
+                    .unwrap_or_else(|| panic!("missing next index for {sender_id}"));
+                if first_id.index < next_index {
+                    self.next_index.insert(sender_id, first_id.index);
+                    self.send_append_entries_to(outputs, sender_id);
+                } else {
+                    info!(
                         "Index of conflicting entry is higher than current next {} {}",
-                        first_id.index, i
-                    ),
-                    None => {
-                        self.next_index.insert(sender_id, first_id.index);
-                    }
-                };
+                        first_id.index, next_index
+                    );
+                }
             }
             Err(AppendReject::LogBehind { last_id }) => {
                 info!("Append was rejected because log is behind: {}", last_id);
-                match self.next_index.get(&sender_id) {
-                    Some(i) if *i > last_id.index => {
-                        self.next_index.insert(sender_id, last_id.index + 1);
-                    }
-                    Some(i) => info!(
+                let next_index = *self
+                    .next_index
+                    .get(&sender_id)
+                    .unwrap_or_else(|| panic!("missing next index for {sender_id}"));
+                if last_id.index + 1 < next_index {
+                    self.next_index.insert(sender_id, last_id.index + 1);
+                    self.send_append_entries_to(outputs, sender_id);
+                } else {
+                    info!(
                         "Index of conflicting entry is higher than current next {} {}",
-                        last_id.index, i
-                    ),
-                    None => {
-                        self.next_index.insert(sender_id, last_id.index + 1);
-                    }
-                };
+                        last_id.index, next_index
+                    )
+                }
             }
             Err(AppendReject::StaleTerm) => {
                 info!("Append was rejected from stale term");
             }
         }
+    }
+    fn send_append_entries(&mut self, outputs: &mut Vec<Output>) {
+        let peers: Vec<_> = self.peers.iter().cloned().collect();
+        for peer in peers {
+            self.send_append_entries_to(outputs, peer);
+        }
+        self.heartbeat_deadline = self.timer + self.heartbeat_interval;
+    }
+
+    fn send_append_entries_to(&mut self, outputs: &mut Vec<Output>, to: NodeId) {
+        let next_index = self
+            .next_index
+            .get(&to)
+            .unwrap_or_else(|| panic!("missing next index for node: {to}"));
+        let entries = self.log.entries(*next_index, MAX_HEARTBEAT_ENTRIES);
+        let prev_index = next_index - 1;
+        let prev_term = self
+            .log
+            .term_at(prev_index)
+            .unwrap_or_else(|| panic!("missing term for previous index: {prev_index}")); // TODO: expect should be handled when snapshotting is implemented.
+        let previous_id = LogId {
+            index: prev_index,
+            term: prev_term,
+        };
+        info!(
+            "sending {} heartbeat entries at log {:?}",
+            entries.len(),
+            previous_id
+        );
+        self.send_msg(
+            outputs,
+            to,
+            Body::AppendEntries {
+                previous_id,
+                leader_commit: self.commit_index,
+                entries,
+            },
+        );
     }
 
     fn reset_election_deadline(&mut self) {

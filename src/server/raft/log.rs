@@ -89,6 +89,22 @@ impl Log {
         self.entries.drain(start..);
     }
 
+    /// Retrieve a clone of entries from the provide index up to the max.
+    /// Max is clamped to the last entry of the log.
+    pub fn entries(&self, from: Index, max: usize) -> Vec<Entry> {
+        let Some(pos_start) = self.pos(from) else {
+            return vec![];
+        };
+        if pos_start >= self.entries.len() {
+            return vec![];
+        }
+        let pos_end = pos_start.saturating_add(max).min(self.entries.len());
+        let Some(entries) = self.entries.get(pos_start..pos_end) else {
+            return vec![];
+        };
+        entries.to_vec()
+    }
+
     /// For leaders to append a new entry for a given command in a given term,
     /// assigning the next index.
     pub fn append(&mut self, term: Term, command: Command) -> LogId {
