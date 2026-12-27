@@ -530,10 +530,12 @@ impl Node {
             .unwrap_or_else(|| panic!("missing next index for node: {to}"));
         let entries = self.log.entries(*next_index, MAX_HEARTBEAT_ENTRIES);
         let prev_index = next_index - 1;
+        // TODO: unwrap should be handled when snapshotting is implemented and the follower
+        // is further behind than the tail of our active log entries.
         let prev_term = self
             .log
             .term_at(prev_index)
-            .unwrap_or_else(|| panic!("missing term for previous index: {prev_index}")); // TODO: expect should be handled when snapshotting is implemented.
+            .unwrap_or_else(|| panic!("missing term for previous index: {prev_index}"));
         let previous_id = LogId {
             index: prev_index,
             term: prev_term,
