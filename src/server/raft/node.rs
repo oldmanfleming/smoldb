@@ -155,9 +155,13 @@ impl Node {
         // All Servers - rule 2
         if self.term < sender_term {
             self.term = sender_term;
+            // This is an optimization to avoid triggering an election when
+            // stepping down from being leader of an old term.
+            if self.role == Role::Leader {
+                self.reset_election_deadline();
+            }
             self.role = Role::Follower;
             self.voted_for = None;
-            self.reset_election_deadline();
         }
 
         let mut outputs = vec![];
@@ -345,7 +349,7 @@ impl Node {
         }
 
         // We should reset the election deadline, even if we have a stale or
-        // inconsistent log as determined below.
+        // inconsistent log to ensure we don't trigger an election for ourselves.
         self.reset_election_deadline();
         self.role = Role::Follower;
 
@@ -447,7 +451,7 @@ impl Node {
         match result {
             Ok(index) => {
                 match self.next_index.get(&sender_id) {
-                    Some(i) if *i < index => {
+                    Some(i) if *i <= index => {
                         self.next_index.insert(sender_id, index + 1);
                     }
                     Some(i) => info!(
@@ -470,6 +474,17 @@ impl Node {
                         self.match_index.insert(sender_id, index);
                     }
                 };
+
+                // If there exists an index N such that N > commitIndex, a majority
+                // of matchIndex[i] ≥ N, and log[N].term == currentTerm:
+                // set commitIndex = N (§5.3, §5.4).
+                let mut values: Vec<Index> = self.match_index.values().copied().collect();
+                values.push(self.log.last_index());
+                values.sort_unstable_by(|a, b| b.cmp(a));
+                let majority = values[values.len() / 2];
+                if majority > self.commit_index && self.log.term_at(majority) == Some(self.term) {
+                    self.commit_index = majority;
+                }
             }
             Err(AppendReject::ConflictingEntry { first_id }) => {
                 info!("Append was rejected from conflicting entry: {}", first_id);
@@ -504,18 +519,6 @@ impl Node {
             Err(AppendReject::StaleTerm) => {
                 info!("Append was rejected from stale term");
             }
-        }
-
-        // If there exists an index N such that N > commitIndex, a majority
-        // of matchIndex[i] ≥ N, and log[N].term == currentTerm:
-        // set commitIndex = N (§5.3, §5.4).
-        let n = self.commit_index + 1;
-        let mut values: Vec<&Index> = self.match_index.values().collect();
-        values.push(&self.commit_index);
-        values.sort_unstable_by(|a, b| b.cmp(a));
-        let majority = *values[values.len() / 2];
-        if majority >= n && self.log.term_at(n) == Some(self.term) {
-            self.commit_index = n;
         }
     }
 
