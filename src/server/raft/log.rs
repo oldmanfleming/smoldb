@@ -107,7 +107,7 @@ impl Log {
 
     /// For leaders to append a new entry for a given command in a given term,
     /// assigning the next index.
-    pub fn append(&mut self, term: Term, command: Command) -> LogId {
+    pub fn append(&mut self, term: Term, command: Option<Command>) -> LogId {
         let index = self.last_index() + 1;
         let entry = Entry {
             index,

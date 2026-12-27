@@ -38,7 +38,7 @@ impl Display for Role {
 pub struct Entry {
     pub term: Term,
     pub index: Index,
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

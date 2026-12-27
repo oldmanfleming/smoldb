@@ -116,8 +116,6 @@ impl Node {
                 }
             }
         }
-        // TODO: If commitIndex > lastApplied: increment lastApplied, apply
-        // log[lastApplied] to state machine (§5.3)
         self.timer += 1;
         results
     }
@@ -175,6 +173,17 @@ impl Node {
             }
         }
 
+        if self.commit_index > self.last_applied_index {
+            let count = self.commit_index - self.last_applied_index;
+            let entries = self
+                .log
+                .entries(self.last_applied_index + 1, count as usize);
+            for entry in entries {
+                outputs.push(Output::Apply(entry));
+            }
+            self.last_applied_index = self.commit_index;
+        }
+
         outputs
     }
 
@@ -182,7 +191,7 @@ impl Node {
         if self.role != Role::Leader {
             return Err(ProposeError::NotLeader);
         }
-        let id = self.log.append(self.term, cmd);
+        let id = self.log.append(self.term, Some(cmd));
         let mut outputs = vec![];
         self.send_append_entries(&mut outputs);
         Ok((id.index, id.term, outputs))
@@ -315,6 +324,13 @@ impl Node {
         for peer in self.peers.iter() {
             self.match_index.insert(*peer, 0);
         }
+        // Append a no-op command to the log to ensure
+        // we send at least one "entry" after becoming a leader
+        // that will allow followers to update their commit index
+        // when recovering from a crash. Without this, an uncommitted
+        // entry may sit in follower logs for a long time until a client
+        // command is received.
+        self.log.append(self.term, None);
         self.send_append_entries(outputs);
     }
 

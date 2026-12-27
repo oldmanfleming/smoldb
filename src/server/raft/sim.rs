@@ -118,7 +118,7 @@ impl Cluster {
             for output in outputs {
                 match output {
                     Output::Send(msg) => remaining.append(&mut self.msg_to_envelopes(msg)),
-                    _ => todo!(),
+                    _ => info!("unsupported output type received: {:?}", output),
                 }
             }
             self.check_invariants();
