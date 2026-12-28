@@ -187,14 +187,14 @@ impl Node {
         outputs
     }
 
-    pub fn propose(&mut self, cmd: Command) -> Result<(Index, Term, Vec<Output>), ProposeError> {
+    pub fn propose(&mut self, cmd: Command) -> Result<(LogId, Vec<Output>), ProposeError> {
         if self.role != Role::Leader {
             return Err(ProposeError::NotLeader);
         }
         let id = self.log.append(self.term, Some(cmd));
         let mut outputs = vec![];
         self.send_append_entries(&mut outputs);
-        Ok((id.index, id.term, outputs))
+        Ok((id, outputs))
     }
 
     #[instrument(skip_all, fields(sender_id, sender_term, sender_last_id))]
@@ -531,6 +531,7 @@ impl Node {
             }
         }
     }
+
     fn send_append_entries(&mut self, outputs: &mut Vec<Output>) {
         let peers: Vec<_> = self.peers.iter().cloned().collect();
         for peer in peers {

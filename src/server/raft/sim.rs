@@ -6,10 +6,16 @@ use std::{
 use thiserror::Error;
 use tracing::info;
 
-use crate::server::raft::{Message, NodeId, Output, Role, Term, Tick, node::Node};
+use crate::{
+    net::Command,
+    server::raft::{
+        Entry, LogId, Message, NodeId, Output, ProposeError, Role, Term, Tick, node::Node,
+    },
+};
 
 struct Cluster {
     nodes: BTreeMap<NodeId, Node>,
+    applied: BTreeMap<NodeId, Vec<Entry>>,
     in_flight: Vec<Envelope>,
     rng: ChaCha8Rng,
     timer: Tick,
@@ -33,6 +39,8 @@ enum ClusterError {
     AssertionFailure(String),
     #[error("matrix failure at seed: {0} size: {1} cause: {2}")]
     MatrixFailure(u64, u64, String),
+    #[error("failed to propose a command: {0}")]
+    ProposeError(String),
 }
 
 impl Cluster {
@@ -53,8 +61,13 @@ impl Cluster {
             let node = Node::new(id, peers, seed, timeout_range.clone(), heartbeat_interval);
             nodes.insert(id, node);
         }
+        let mut applied = BTreeMap::new();
+        for id in 0..n {
+            applied.insert(id, vec![]);
+        }
         Self {
             nodes,
+            applied,
             in_flight: vec![],
             rng,
             timer: 0,
@@ -66,21 +79,23 @@ impl Cluster {
     }
 
     fn tick_all(&mut self) {
-        let mut nodes: Vec<&mut Node> = self.nodes.values_mut().collect();
+        let mut nodes: Vec<NodeId> = self.nodes.keys().cloned().collect();
         nodes.shuffle(&mut self.rng);
-        let mut outputs = vec![];
-        for node in nodes {
-            outputs.append(&mut node.tick());
-        }
-        for output in outputs {
-            match output {
-                Output::Send(msg) => {
-                    let mut envelopes = self.msg_to_envelopes(msg);
-                    self.in_flight.append(&mut envelopes)
+        for id in nodes.into_iter() {
+            let node = self.nodes.get_mut(&id).unwrap();
+            let outputs = node.tick();
+            for output in outputs {
+                match output {
+                    Output::Send(msg) => {
+                        let mut envelopes = self.msg_to_envelopes(msg);
+                        self.in_flight.append(&mut envelopes)
+                    }
+                    Output::Apply(entry) => self.apply(id, entry),
+                    _ => todo!(),
                 }
-                _ => todo!(),
             }
         }
+
         // Checking once at the end of ticking all nodes is fine,
         // because ticking on it's own doesn't cause nodes to communicate
         // with each other. In deliver_due bellow, we check on each message
@@ -110,20 +125,57 @@ impl Cluster {
                 continue;
             }
 
-            let node = self
-                .nodes
-                .get_mut(&e.to)
-                .expect("node produced unexpected destination");
-            let outputs = node.step(e.msg);
+            let outputs = self.nodes.get_mut(&e.to).unwrap().step(e.msg);
             for output in outputs {
                 match output {
-                    Output::Send(msg) => remaining.append(&mut self.msg_to_envelopes(msg)),
+                    Output::Send(msg) => {
+                        let mut envelopes = self.msg_to_envelopes(msg);
+                        remaining.append(&mut envelopes);
+                    }
+                    Output::Apply(entry) => self.apply(e.to, entry),
                     _ => info!("unsupported output type received: {:?}", output),
                 }
             }
             self.check_invariants();
         }
         self.in_flight = remaining;
+    }
+
+    fn propose(&mut self, cmd: Command) -> Result<LogId, ClusterError> {
+        let mut nodes: Vec<NodeId> = self.nodes.keys().cloned().collect();
+        nodes.shuffle(&mut self.rng);
+
+        for id in nodes {
+            let node = self.nodes.get_mut(&id).unwrap();
+            match node.propose(cmd.clone()) {
+                Err(ProposeError::NotLeader) => {
+                    info!(
+                        "sent proposed command to node that was not leader: {} {:?}",
+                        node.id, cmd
+                    );
+                    continue;
+                }
+                Ok((log_id, outputs)) => {
+                    for output in outputs {
+                        match output {
+                            Output::Send(msg) => {
+                                let mut envelopes = self.msg_to_envelopes(msg);
+                                self.in_flight.append(&mut envelopes)
+                            }
+                            Output::Apply(entry) => self.apply(id, entry),
+                            _ => todo!(),
+                        }
+                    }
+                    self.check_invariants();
+                    return Ok(log_id);
+                }
+            }
+        }
+
+        Err(ClusterError::ProposeError(format!(
+            "failed to find a leader: {}",
+            self.timer
+        )))
     }
 
     fn msg_to_envelopes(&mut self, msg: Message) -> Vec<Envelope> {
@@ -142,6 +194,10 @@ impl Cluster {
             })
         }
         envelopes
+    }
+
+    fn apply(&mut self, id: NodeId, entry: Entry) {
+        self.applied.get_mut(&id).unwrap().push(entry)
     }
 
     fn partition(&mut self, partitions: Vec<Vec<NodeId>>) {
