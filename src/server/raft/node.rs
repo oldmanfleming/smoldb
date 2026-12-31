@@ -16,8 +16,6 @@ use crate::{
     },
 };
 
-const MAX_HEARTBEAT_ENTRIES: usize = 1000;
-
 #[derive(Debug)]
 pub struct Node {
     pub(crate) id: NodeId,
@@ -55,6 +53,7 @@ pub struct Node {
     /// Must not violate raft's timing requirement (5.6).
     /// Heartbeat interval should be an order of magnatude lower than the election timeout.
     pub(crate) heartbeat_interval: Tick,
+    pub(crate) max_heartbeat_entries: usize,
 }
 
 impl Node {
@@ -64,6 +63,7 @@ impl Node {
         seed: u64,
         timeout_range: Range<Tick>,
         heartbeat_interval: Tick,
+        max_heartbeat_entries: usize,
     ) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let election_deadline = rng.random_range(timeout_range.clone());
@@ -85,6 +85,7 @@ impl Node {
             election_deadline,
             heartbeat_deadline: 0, // not set on followers.
             heartbeat_interval,
+            max_heartbeat_entries,
         }
     }
 
@@ -545,7 +546,7 @@ impl Node {
             .next_index
             .get(&to)
             .unwrap_or_else(|| panic!("missing next index for node: {to}"));
-        let entries = self.log.entries(*next_index, MAX_HEARTBEAT_ENTRIES);
+        let entries = self.log.entries(*next_index, self.max_heartbeat_entries);
         let prev_index = next_index - 1;
         // TODO: unwrap should be handled when snapshotting is implemented and the follower
         // is further behind than the tail of our active log entries.

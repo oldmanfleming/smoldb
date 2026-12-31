@@ -52,13 +52,21 @@ impl Cluster {
         msg_delay: Range<u64>,
         drop_probability: f64,
         duplicate_probability: f64,
+        max_heartbeat_entries: usize,
     ) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let mut nodes = BTreeMap::new();
         for id in 0..n {
             let peers = (0..n).filter(|x| *x != id).collect();
             let seed = rng.random();
-            let node = Node::new(id, peers, seed, timeout_range.clone(), heartbeat_interval);
+            let node = Node::new(
+                id,
+                peers,
+                seed,
+                timeout_range.clone(),
+                heartbeat_interval,
+                max_heartbeat_entries,
+            );
             nodes.insert(id, node);
         }
         let mut applied = BTreeMap::new();
@@ -366,6 +374,7 @@ mod simulation_tests {
     const TIMEOUT_RANGE: Range<u64> = 150..300;
     const HEARTBEAT_INTERVAL: u64 = 15;
     const MSG_DELAY: Range<u64> = 10..20;
+    const MAX_HEARTBEAT_ENTRIES: usize = 1000;
     const UNSTABLE_DROP_PROBABILITY: f64 = 0.2;
     const UNSTABLE_DUPLICATE_PROBABILITY: f64 = 0.2;
     const STABLE_DROP_PROBABILITY: f64 = 0.0;
@@ -407,6 +416,7 @@ mod simulation_tests {
                 MSG_DELAY,
                 STABLE_DROP_PROBABILITY,
                 STABLE_DUPLICATE_PROBABILITY,
+                MAX_HEARTBEAT_ENTRIES,
             );
 
             // Check that a leader is elected within bounded number of ticks.
@@ -444,6 +454,7 @@ mod simulation_tests {
                 MSG_DELAY,
                 UNSTABLE_DROP_PROBABILITY,
                 UNSTABLE_DUPLICATE_PROBABILITY,
+                MAX_HEARTBEAT_ENTRIES,
             );
 
             // Check that a leader is elected within bounded number of ticks
@@ -466,6 +477,7 @@ mod simulation_tests {
                 MSG_DELAY,
                 STABLE_DROP_PROBABILITY,
                 STABLE_DUPLICATE_PROBABILITY,
+                MAX_HEARTBEAT_ENTRIES,
             );
 
             cluster
@@ -552,6 +564,7 @@ mod simulation_tests {
                 MSG_DELAY,
                 UNSTABLE_DROP_PROBABILITY,
                 UNSTABLE_DUPLICATE_PROBABILITY,
+                MAX_HEARTBEAT_ENTRIES,
             );
 
             cluster
@@ -622,6 +635,7 @@ mod simulation_tests {
                 MSG_DELAY,
                 UNSTABLE_DROP_PROBABILITY,
                 UNSTABLE_DUPLICATE_PROBABILITY,
+                MAX_HEARTBEAT_ENTRIES,
             );
 
             cluster
@@ -681,6 +695,7 @@ mod simulation_tests {
                 MSG_DELAY,
                 UNSTABLE_DROP_PROBABILITY,
                 UNSTABLE_DUPLICATE_PROBABILITY,
+                MAX_HEARTBEAT_ENTRIES,
             );
 
             let mut partitioned = false;
@@ -733,6 +748,72 @@ mod simulation_tests {
                             .nodes
                             .values()
                             .all(|n| n.last_applied_index >= max_applied as u64)
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn unstable_partition_follower_catchup() {
+        run_test_matrix(|size, seed| {
+            // We use a smaller max to minimize the large number of proposals we need
+            // to send to test the boundaries of the values.
+            let max_heartbeat_entries = 100;
+            let mut cluster = Cluster::new(
+                size,
+                seed,
+                TIMEOUT_RANGE,
+                HEARTBEAT_INTERVAL,
+                MSG_DELAY,
+                UNSTABLE_DROP_PROBABILITY,
+                UNSTABLE_DUPLICATE_PROBABILITY,
+                max_heartbeat_entries,
+            );
+
+            cluster
+                .tick_until(UNSTABLE_INITIAL_ELECTION, |cluster| {
+                    cluster.leaders().len() == 1
+                })
+                .unwrap();
+
+            // Isolate a random follower
+            let mut followers: Vec<_> = cluster
+                .nodes
+                .values()
+                .filter(|n| n.role == Role::Follower)
+                .map(|n| n.id)
+                .collect();
+            followers.shuffle(&mut cluster.rng);
+            let follower = followers.first().unwrap();
+            let (majority, isolated) = cluster.nodes.keys().partition(|id| *id != follower);
+            cluster.partition(vec![majority, isolated]);
+
+            let mut proposed = 0;
+            // range end should be higher than max heartbeat entries to ensure we exercise chunking boundaries
+            let target: usize = cluster.rng.random_range(0..max_heartbeat_entries * 2);
+            while proposed < target {
+                cluster.tick_all();
+                cluster.deliver_due();
+                let key = cluster.rng.random::<u64>().to_string();
+                if cluster.propose(Command::Remove { key }).is_ok() {
+                    proposed += 1;
+                }
+            }
+
+            let max_applied = cluster
+                .applied
+                .values()
+                .max_by_key(|a| a.len())
+                .unwrap()
+                .len();
+
+            cluster.heal();
+
+            // Tick until the isolated follower has applied all the entries it missed during
+            // partititoning.
+            cluster
+                .tick_until(UNSTABLE_HEAL_CONVERGE, |cluster| {
+                    cluster.applied.get(follower).unwrap().len() >= max_applied
                 })
                 .unwrap();
         });
