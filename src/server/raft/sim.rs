@@ -219,6 +219,72 @@ impl Cluster {
             leaders,
             self.timer
         );
+
+        // Invariant: When two nodes agree on a given term at their highest index,
+        // every log entry must match between their logs for all lower indexes.
+        let nodes: Vec<_> = self.nodes.values().collect();
+        for (i, a) in nodes.iter().enumerate() {
+            for b in nodes[i + 1..].iter() {
+                let tail = a.log.last_index().min(b.log.last_index());
+                for index in (1..=tail).rev() {
+                    let a_term = a.log.term_at(index);
+                    let b_term = b.log.term_at(index);
+                    if a_term == b_term {
+                        let a_entries = a.log.entries(1, index as usize);
+                        let b_entries = b.log.entries(1, index as usize);
+                        assert_eq!(
+                            a_entries, b_entries,
+                            "log mismatch for same term between {} and {}",
+                            a.id, b.id
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Invariant: Indexes of applied entries must always be monotonicaly increasing
+        // without gaps.
+        for (node, applied) in self.applied.iter() {
+            for (idx, entry) in applied.iter().enumerate() {
+                assert_eq!(
+                    idx + 1,
+                    entry.index as usize,
+                    "applied entries mismatch for node {}",
+                    node
+                );
+            }
+        }
+
+        // Invariant: all node's applied entries must agree
+        let (max_node, max_applied) = self.applied.iter().max_by_key(|(_, v)| v.len()).unwrap();
+        for (node, applied) in self.applied.iter() {
+            let common_applied = &max_applied[..applied.len()];
+            assert_eq!(
+                common_applied,
+                &applied[..],
+                "applied mismatch for node {} against max node {}",
+                node,
+                max_node
+            );
+        }
+
+        // Inviariant check: All leaders for their given term, must have all applied
+        // entries less-than or equal to that term.
+        for leader in self.nodes.values().filter(|n| n.role == Role::Leader) {
+            let required: Vec<_> = max_applied
+                .iter()
+                .take_while(|e| e.term <= leader.term)
+                .collect();
+            let leader_entries = leader.log.entries(1, required.len());
+            assert_eq!(
+                required,
+                leader_entries.iter().collect::<Vec<&Entry>>(),
+                "leader {} is missing max applied entries from {}",
+                leader.id,
+                max_node
+            );
+        }
     }
 
     /// Tick the cluster until a predicate is reached, otherwise fail.
@@ -595,6 +661,78 @@ mod simulation_tests {
             cluster
                 .tick_until(UNSTABLE_HEAL_CONVERGE, |cluster| {
                     cluster.leaders().len() == 1 && cluster.candidates().is_empty()
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    // We expect that under failure conditions (e.g, partitioning/healing,
+    // message drops/duplication, etc.) that every proposed command that gets
+    // commited eventually appears in every node's applied sequence once the network
+    // heals.
+    fn unstable_replication() {
+        run_test_matrix(|size, seed| {
+            let mut cluster = Cluster::new(
+                size,
+                seed,
+                TIMEOUT_RANGE,
+                HEARTBEAT_INTERVAL,
+                MSG_DELAY,
+                UNSTABLE_DROP_PROBABILITY,
+                UNSTABLE_DUPLICATE_PROBABILITY,
+            );
+
+            let mut partitioned = false;
+            for _ in 0..1000 {
+                cluster.tick_all();
+                cluster.deliver_due();
+                if cluster.rng.random_bool(0.05) {
+                    let key = cluster.rng.random::<u64>().to_string();
+                    let _ = cluster.propose(Command::Remove { key });
+                }
+                if cluster.rng.random_bool(0.01) {
+                    if partitioned {
+                        cluster.heal();
+                    } else {
+                        let mut nodes: Vec<NodeId> = cluster.nodes.keys().copied().collect();
+                        nodes.shuffle(&mut cluster.rng);
+                        let (partitioned, healthy) =
+                            nodes.iter().partition(|_| cluster.rng.random_bool(0.5));
+                        cluster.partition(vec![partitioned, healthy]);
+                    }
+                    partitioned = !partitioned;
+                }
+            }
+
+            let max_applied = cluster
+                .applied
+                .values()
+                .max_by_key(|a| a.len())
+                .unwrap()
+                .len();
+            cluster.heal();
+            cluster
+                .tick_until(UNSTABLE_HEAL_CONVERGE, |cluster| {
+                    if cluster.leaders().len() != 1 {
+                        return false;
+                    }
+                    let leader = cluster
+                        .nodes
+                        .values()
+                        .find(|n| n.role == Role::Leader)
+                        .unwrap();
+                    // consider that the cluster could apply no-op commands to drive
+                    // committing. We only assert that the last applied is _greater_ than
+                    // or equal to the max that was captured prior to the healing phase.
+                    cluster
+                        .applied
+                        .iter()
+                        .all(|(_, applied)| applied.len() as u64 == leader.log.last_index())
+                        && cluster
+                            .nodes
+                            .values()
+                            .all(|n| n.last_applied_index >= max_applied as u64)
                 })
                 .unwrap();
         });
