@@ -288,6 +288,8 @@ impl Cluster {
         // Inviariant check: All leaders for their given term, must have all applied
         // entries less-than or equal to that term.
         for leader in self.nodes.values().filter(|n| n.role == Role::Leader) {
+            // Note: creation term != commited term (a stale leader from a term between creation
+            // and commit doesn't violate leader completeness).
             let required: Vec<_> = max_applied
                 .iter()
                 .take_while(|e| self.commited_term[&e.index] <= leader.term)
@@ -837,23 +839,38 @@ mod simulation_tests {
     // This test is specifically to address the problem presented in figure 8 of the raft
     // paper. An entry can not be safely commited by the leader of a given term, until the leader
     // has commited at least one entry for it's current term.
+    // NOTE: if the key inviariant check in node.rs is removed, this test will fail:
+    // ```
+    // self.commit_index && self.log.term_at(majority) == Some(self.term)
+    // ```
     fn stable_old_term_entries_not_commited_until_leader_term_entry_commit() {
         let cluster_sizes = &[5]; // The scenario specifically occurs in a 5-node cluster
         run_test_matrix(cluster_sizes, SEEDS, |size, seed| {
+            // The values for this test are specifically set
+            // to have finer-grained control over the behaviour
+            // of the nodes to match the figure 8 scenarios.
+            // For example: max heart beat entries is set to 1 and msg delay is significantly lower
+            // than heartbeat_interval to ensure that we can catch s1 in step c
+            // before it has sent it's no-op entry to more than one other node.
             let max_heartbeat_entries = 1;
+            let heartbeat_interval = 15;
+            let msg_delay = 1..2;
+            let duplicate_probability = 0.0;
+            let drop_probability = 0.0;
             let mut cluster = Cluster::new(
                 size,
                 seed,
                 TIMEOUT_RANGE,
-                HEARTBEAT_INTERVAL,
-                1..2,
-                0.0,
-                0.0,
+                heartbeat_interval,
+                msg_delay,
+                drop_probability,
+                duplicate_probability,
                 max_heartbeat_entries,
             );
 
             cluster
                 .tick_until(STABLE_INITIAL_ELECTION, |cluster| {
+                    // We need to wait for the first leader to apply a no-op entry at index one (step a).
                     cluster.leaders().len() == 1 && cluster.applied.values().all(|a| !a.is_empty())
                 })
                 .unwrap();
@@ -875,7 +892,7 @@ mod simulation_tests {
             cluster.partition(vec![vec![s1, s2], others.clone()]);
 
             let c1 = cluster.random_command();
-            let l1 = cluster.propose(s1, c1).unwrap();
+            let l1 = cluster.propose(s1, c1).unwrap(); // index 2 of step a
 
             // wait until the first entry is replicated in the minority partition
             cluster
@@ -937,6 +954,8 @@ mod simulation_tests {
                         >= l1.index
                 })
                 .unwrap();
+            // This is the exact figure-8 moment: a majority of {s1, s2, s3} holds l1, yet
+            // the new_leader must not commit it yet, because l1.term < new_term
             assert!(cluster.nodes.get(&new_leader).unwrap().commit_index < l1.index);
 
             cluster.partition(vec![vec![new_leader, other], vec![s3, s4, s5]]);
@@ -964,6 +983,8 @@ mod simulation_tests {
                         .values()
                         .find(|n| n.role == Role::Leader)
                         .unwrap();
+                    // The s5_term check at the l1 index is the final proof that
+                    // c1 was overwritten.
                     cluster
                         .applied
                         .values()

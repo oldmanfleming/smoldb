@@ -491,6 +491,9 @@ impl Node {
                 values.push(self.log.last_index());
                 values.sort_unstable_by(|a, b| b.cmp(a));
                 let majority = values[values.len() / 2];
+                // the term portion of this check is the critical check described in figure 8
+                // that ensures an entry is not commited in a previous term until we have commited
+                // an entry at the current term
                 if majority > self.commit_index && self.log.term_at(majority) == Some(self.term) {
                     self.commit_index = majority;
                 }
